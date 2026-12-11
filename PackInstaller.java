@@ -1,0 +1,1366 @@
+import com.google.gson.*;
+import java.awt.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+import java.util.List;
+import java.util.regex.Pattern;
+import java.util.zip.*;
+import javax.swing.*;
+
+public final class PackInstaller {
+    private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Color NAVY = new Color(0x102C43);
+    private static final Color AQUA = new Color(0x126C79);
+    private static final Color SURFACE = new Color(0xEFF5F8);
+    private static final Color INK = new Color(0x18354B);
+    private static final Color MUTED = new Color(0x4C6475);
+    private static final Color BORDER = new Color(0xD6E4EA);
+    private static final Color GREEN = new Color(0x167044);
+    private static final Color RED = new Color(0xB91C1C);
+    private static final Color YELLOW = new Color(0x946200);
+    private static PackSpec PACK;
+    private static Path assets;
+    private static String STATE;
+    private static String VERSION_FILE;
+    private static OptionalContent optionalContent;
+    record PackSpec(String id, String name, String version, String loaderProfile, String installerTitle,
+                    String modLoader, String modLoaderVersion, String minecraftVersion,
+                    Set<String> shaderFiles, Set<String> resourceFiles, Set<String> sharedVisualFiles,
+                    Set<String> shaderRequirements, int formatVersion, String baseArchive, String optionalArchive,
+                    String loaderMetadata, List<PackMod> requiredMods, List<PackMod> optionalMods,
+                    List<PackMod> bundledDependencies, List<String> requiredFiles, List<String> optionalFiles,
+                    Map<String, Set<String>> shaderVersions,
+                    Map<String, Map<String, Set<String>>> modCompatibility) {}
+    record OptionalContent(boolean resources, boolean shaders) {}
+    record ShaderCheck(List<String> required, List<String> missing, boolean failed) {
+        Optional<String> warning() {
+            if (failed) return Optional.of("Could not check shader requirements");
+            return missing.isEmpty() ? Optional.empty() : Optional.of("Requires " + String.join(", ", missing));
+        }
+
+        String tooltip() {
+            String description = "Adds shader packs and presets for your existing Iris installation. Shaders can reduce FPS.";
+            if (failed)
+                return "<html>" + description + "<br><font color='#B91C1C'>Could not check requirements</font></html>";
+            if (required.isEmpty()) return description;
+            if (missing.isEmpty())
+                return "<html>" + description + "<br><font color='#167044'>Requirements met: "
+                    + html(String.join(", ", required)) + "</font></html>";
+            StringBuilder result = new StringBuilder("<html>").append(description).append("<font color='#B91C1C'>");
+            for (String name : missing) result.append("<br>Install ").append(html(name));
+            return result.append("</font></html>").toString();
+        }
+
+        private static String html(String value) {
+            return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        }
+    }
+    record PackMod(String id, String name, String version, String path) {}
+    record Choices(boolean extras, boolean resources, boolean shaders, boolean replaceConfigs, boolean keybinds) {}
+    record Mod(String id, String name, String version, Set<String> provides, Set<String> needs, List<Mod> embedded) {}
+    record Plan(Path game, String version, Choices choices, Map<String, byte[]> files,
+                Map<String, String> previous, Map<String, Path> replacements, List<String> report) {}
+    record Removal(Path game, Path launcher, List<String> files, Map<String, String> restores, List<String> report) {}
+    record InstallationLocation(String operatingSystem, String launcherName, Path launcher, Path game) {}
+    private enum LoaderEvidence { INSTALLED_FILES, LAST_LAUNCH, MISSING }
+    private static final Pattern LOADER_START = Pattern.compile(
+        "^\\[[^\\]]+\\] \\[main/INFO\\]: Loading Minecraft (\\S+) with (Fabric|Quilt) Loader (\\S+)(?:\\s.*)?$");
+    private static final Pattern MODLAUNCHER_START = Pattern.compile(
+        "^\\[[^\\]]+\\] \\[main/INFO\\](?: \\[[^\\]]+\\])?: ModLauncher running: args \\[");
+
+    private static PackSpec loadPack() throws IOException {
+        try (InputStream input = asset("modpack.json")) {
+            PackSpec pack = JSON.fromJson(new InputStreamReader(input, StandardCharsets.UTF_8), PackSpec.class);
+            if (pack == null || (pack.formatVersion() != 1 && pack.formatVersion() != 2)
+                    || pack.name() == null || pack.name().isBlank()
+                    || !pack.id().matches("[a-z0-9_-]+") || !pack.loaderProfile().matches("[a-zA-Z0-9._+-]+")
+                    || !pack.version().matches("\\d+\\.\\d+\\.\\d+"))
+                throw new IOException("Invalid pack manifest.");
+            return pack;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        try {
+            Path installer = Path.of(PackInstaller.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            assets = installer.resolveSibling("modpack_assets.zip");
+            if (!Files.isRegularFile(assets))
+                throw new IOException("Put modpack_assets.zip beside the installer JAR. Expected: " + assets);
+            PACK = loadPack();
+            STATE = "." + PACK.id() + "-pack.json";
+            VERSION_FILE = PACK.id() + "-version.txt";
+            optionalContent = detectOptionalContent();
+        } catch (IOException | RuntimeException e) {
+            if (args.length != 0 || GraphicsEnvironment.isHeadless()) throw e;
+            runGui(() -> JOptionPane.showMessageDialog(null, e.getMessage(),
+                "Could not open modpack assets", JOptionPane.ERROR_MESSAGE), 1);
+            return;
+        }
+        if (args.length >= 1 && args[0].equals("--detect")) {
+            InstallationLocation location = requestedLocation(Arrays.copyOfRange(args, 1, args.length));
+            System.out.println("Detected OS: " + location.operatingSystem());
+            System.out.println("Detected launcher: " + location.launcherName());
+            System.out.println("Minecraft launcher folder: " + location.launcher());
+            System.out.println("Minecraft game folder: " + location.game());
+            System.out.println(installedVersionLabel(readInstalledVersion(location.game())));
+            System.out.println("Available version: " + PACK.version());
+            System.out.println("Pack: " + PACK.name());
+            System.out.println("Resource packs: " + optionalContent.resources());
+            System.out.println("Shader packs: " + optionalContent.shaders());
+            System.out.println("Shader option: " + (optionalContent.shaders()
+                ? checkShaders(location.game()).warning().orElse("Requirements met") : "Unavailable"));
+            System.out.println("Uninstall option: " + (hasInstallRecord(location.game()) ? "Available" : "Unavailable"));
+            System.out.println("Required loader: " + switch (loaderEvidence(location.game())) {
+                case INSTALLED_FILES -> "Installed in game folder";
+                case LAST_LAUNCH -> "Matched in last launch log";
+                case MISSING -> "Missing";
+            });
+            return;
+        }
+        if (args.length == 1 && args[0].equals("--list-mods")) {
+            previewMods().forEach((group, entries) -> {
+                System.out.println(group);
+                entries.forEach(System.out::println);
+            });
+            return;
+        }
+        if ((args.length == 7 || args.length == 8) && args[0].equals("--test-install")) {
+            Plan plan = plan(Path.of(args[1]), new Choices(
+                Boolean.parseBoolean(args[3]), Boolean.parseBoolean(args[4]), Boolean.parseBoolean(args[5]),
+                Boolean.parseBoolean(args[6]), args.length == 8 && Boolean.parseBoolean(args[7])));
+            plan.report().forEach(System.out::println);
+            install(plan);
+            return;
+        }
+        if (args.length == 4 && args[0].equals("--test-uninstall")) {
+            Removal removal = planRemoval(Path.of(args[1]), Path.of(args[2]), Boolean.parseBoolean(args[3]));
+            removal.report().forEach(System.out::println);
+            uninstall(removal);
+            return;
+        }
+        InstallationLocation location = requestedLocation(args);
+        runGui(() -> show(location), 0);
+    }
+
+    private static void runGui(Runnable task, int closedStatus) throws Exception {
+        int status = 1;
+        try {
+            SwingUtilities.invokeAndWait(task);
+            status = closedStatus;
+        } finally {
+            System.exit(status);
+        }
+    }
+
+    private static void show(InstallationLocation location) {
+        LoaderEvidence evidence = loaderEvidence(location.game());
+        JCheckBox extras = new JCheckBox("Extra client mods", true);
+        extras.setToolTipText("Adds optional client features such as chat heads, animations, and HUD overlays.");
+        JCheckBox resources = new JCheckBox("Resource packs and GUI themes", optionalContent.resources());
+        resources.setEnabled(optionalContent.resources());
+        resources.setToolTipText(optionalContent.resources()
+            ? "Installs the included packs and applies the modpack's enabled list and load order."
+            : "This modpack has no resource packs.");
+        JCheckBox shaders = new JCheckBox("Shaders and presets", false);
+        ShaderCheck shaderCheck = checkShaders(location.game());
+        Optional<String> shaderWarning = shaderCheck.warning();
+        shaders.setEnabled(optionalContent.shaders() && shaderWarning.isEmpty());
+        shaders.setToolTipText(optionalContent.shaders()
+            ? shaderCheck.tooltip()
+            : "This modpack has no shader packs.");
+        JCheckBox replaceConfigs = new JCheckBox("Replace existing mod configs with pack defaults", false);
+        replaceConfigs.setToolTipText("Overwrites matching mod settings with pack defaults. Leave unchecked to keep yours.");
+        boolean hasKeybinds = PACK.optionalFiles() != null && PACK.optionalFiles().contains("keybind-options.txt");
+        JCheckBox keybinds = new JCheckBox("Apply modpack keybinds", hasKeybinds);
+        keybinds.setEnabled(hasKeybinds);
+        keybinds.setToolTipText(hasKeybinds
+            ? "Applies the pack's keyboard and mouse bindings. Keeps unrelated Minecraft settings."
+            : "This modpack has no keybind preset.");
+        JPanel detected = section("Detected installation");
+        detected.add(label("Operating system: " + location.operatingSystem(), MUTED, 13, false));
+        detected.add(label("Launcher layout: " + location.launcherName(), MUTED, 13, false));
+        detected.add(pathLabel("Game folder: " + location.game()));
+        if (!location.game().equals(location.launcher()))
+            detected.add(pathLabel("Launcher folder: " + location.launcher()));
+        try {
+            String installed = readInstalledVersion(location.game());
+            detected.add(label(installedVersionLabel(installed), installedVersionColor(installed), 13, true));
+        } catch (IOException | RuntimeException e) {
+            detected.add(label("Installed version: could not read version file", RED, 13, true));
+        }
+        JPanel settings = section("Install options");
+        for (JCheckBox box : List.of(extras, resources, shaders, keybinds, replaceConfigs)) {
+            box.setOpaque(false);
+            box.setForeground(INK);
+            box.setFont(box.getFont().deriveFont(13f));
+        }
+        settings.add(extras);
+        settings.add(resources);
+        JPanel shaderRow = new JPanel();
+        shaderRow.setLayout(new BoxLayout(shaderRow, BoxLayout.X_AXIS));
+        shaderRow.setOpaque(false);
+        shaderRow.setToolTipText(shaders.getToolTipText());
+        shaderRow.add(shaders);
+        if (optionalContent.shaders() && !PACK.shaderRequirements().isEmpty()) {
+            JLabel status = shaderWarning
+                .map(message -> requirementBadge("\u2717 " + message, RED, new Color(0xFEECEC)))
+                .orElseGet(() -> requirementBadge("\u2713 Requirements met", GREEN, new Color(0xE5F6ED)));
+            status.setToolTipText(shaders.getToolTipText());
+            shaderRow.add(Box.createHorizontalStrut(10));
+            shaderRow.add(status);
+        }
+        settings.add(shaderRow);
+        settings.add(keybinds);
+        settings.add(replaceConfigs);
+        JButton preview = button("Preview Mods", "Lists all bundled mods and their versions.", false);
+        preview.addActionListener(event -> showModPreview());
+        JPanel content = new JPanel(new BorderLayout());
+        content.setBackground(SURFACE);
+        content.add(buildHeader(preview, evidence), BorderLayout.NORTH);
+        JPanel body = new JPanel();
+        body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+        body.setOpaque(false);
+        body.setBorder(BorderFactory.createEmptyBorder(16, 20, 4, 20));
+        body.add(detected);
+        body.add(Box.createVerticalStrut(12));
+        body.add(settings);
+        body.add(Box.createVerticalStrut(10));
+        body.add(label("Close Minecraft and its launcher before installing.", MUTED, 12, false));
+        content.add(body, BorderLayout.CENTER);
+        int action = installerAction(content, hasInstallRecord(location.game()));
+        if (action < 0 || action == 2) return;
+        try {
+            Path gameFolder = location.game();
+            Path launcherFolder = location.launcher();
+            if (action == 1) {
+                JCheckBox removeEdits = new JCheckBox("Also remove edited pack configs", false);
+                removeEdits.setToolTipText("Removes configs installed by the pack even if you changed them.");
+                if (JOptionPane.showConfirmDialog(null, removeEdits, "Uninstall options",
+                        JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+                Removal removal = planRemoval(gameFolder, launcherFolder, removeEdits.isSelected());
+                if (confirm(removal.report(), "Review uninstall")) {
+                    uninstall(removal);
+                    JOptionPane.showMessageDialog(null, PACK.name() + " was uninstalled.");
+                }
+                return;
+            }
+            Plan plan = plan(gameFolder,
+                new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
+                    replaceConfigs.isSelected(), keybinds.isSelected()));
+            if (!confirm(plan.report(), "Review " + plan.version())) return;
+            install(plan);
+            JOptionPane.showMessageDialog(null, "Pack " + plan.version()
+                + " is ready. Start your existing " + PACK.modLoader() + " " + PACK.modLoaderVersion()
+                + " installation for Minecraft " + PACK.minecraftVersion() + ".");
+        } catch (Exception e) {
+            JOptionPane.showMessageDialog(null, e.getMessage(), "Installation stopped", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private static JPanel buildHeader(JButton preview, LoaderEvidence evidence) {
+        JPanel header = new JPanel(new BorderLayout(14, 14)) {
+            @Override protected void paintComponent(Graphics graphics) {
+                super.paintComponent(graphics);
+                Graphics2D g = (Graphics2D) graphics.create();
+                try {
+                    g.setPaint(new GradientPaint(0, 0, NAVY, getWidth(), getHeight(), new Color(0x115760)));
+                    g.fillRect(0, 0, getWidth(), getHeight());
+                    g.setColor(new Color(0x47D5CE));
+                    g.fillRect(0, getHeight() - 3, getWidth(), 3);
+                } finally {
+                    g.dispose();
+                }
+            }
+        };
+        header.setBorder(BorderFactory.createEmptyBorder(20, 22, 18, 22));
+
+        JPanel titleRow = new JPanel(new BorderLayout(14, 0));
+        titleRow.setOpaque(false);
+        JComponent emblem = new JComponent() {
+            @Override protected void paintComponent(Graphics graphics) {
+                Graphics2D g = (Graphics2D) graphics.create();
+                try {
+                    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g.setColor(new Color(0x18465A));
+                    g.fillRoundRect(0, 0, 52, 52, 16, 16);
+                    g.setColor(new Color(0x467280));
+                    g.drawRoundRect(0, 0, 51, 51, 16, 16);
+                    g.translate(9, 9);
+                    g.scale(2, 2);
+                    HeaderIcon.PACK.draw(g);
+                } finally {
+                    g.dispose();
+                }
+            }
+        };
+        emblem.setPreferredSize(new Dimension(52, 52));
+        titleRow.add(emblem, BorderLayout.WEST);
+        JPanel heading = new JPanel(new GridLayout(0, 1, 0, 2));
+        heading.setOpaque(false);
+        heading.add(label(PACK.installerTitle(), Color.WHITE, 25, true));
+        heading.add(label(PACK.name(), new Color(0xB6E9E8), 13, false));
+        titleRow.add(heading, BorderLayout.CENTER);
+        header.add(titleRow, BorderLayout.CENTER);
+
+        JPanel release = new JPanel(new GridBagLayout());
+        release.setOpaque(false);
+        GridBagConstraints chipPosition = new GridBagConstraints();
+        chipPosition.anchor = GridBagConstraints.LINE_START;
+        chipPosition.insets = new Insets(0, 0, 0, 7);
+        if (evidence == LoaderEvidence.MISSING) {
+            chipPosition.gridx = 1;
+            chipPosition.insets = new Insets(0, 0, 5, 7);
+            JLabel warning = label("\u26A0 Loader missing!", new Color(0xFFDD73), 12, true);
+            warning.setToolTipText(loaderInstallMessage());
+            release.add(warning, chipPosition);
+        }
+        chipPosition.gridy = 1;
+        chipPosition.gridx = 0;
+        chipPosition.insets = new Insets(0, 0, 0, 7);
+        release.add(headerChip("Pack " + PACK.version(), HeaderIcon.PACK), chipPosition);
+        chipPosition.gridx = 1;
+        JLabel loaderChip = headerChip(PACK.modLoader() + " " + PACK.modLoaderVersion(),
+            HeaderIcon.forLoader(PACK.modLoader()));
+        if (evidence == LoaderEvidence.LAST_LAUNCH)
+            loaderChip.setToolTipText("The latest launch log in this game folder reports the required loader and Minecraft versions.");
+        release.add(loaderChip, chipPosition);
+        chipPosition.gridx = 2;
+        chipPosition.weightx = 1;
+        release.add(headerChip("Minecraft " + PACK.minecraftVersion(), HeaderIcon.MINECRAFT), chipPosition);
+        header.add(release, BorderLayout.SOUTH);
+
+        JPanel previewArea = new JPanel(new GridBagLayout());
+        previewArea.setOpaque(false);
+        preview.setContentAreaFilled(false);
+        preview.setForeground(new Color(0xE2FCFB));
+        preview.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(0x6EABAD), 1, true),
+            BorderFactory.createEmptyBorder(7, 11, 7, 11)));
+        previewArea.add(preview);
+        header.add(previewArea, BorderLayout.EAST);
+        return header;
+    }
+
+    private static JLabel headerChip(String text, Icon icon) {
+        JLabel chip = label(text, new Color(0xD7F2F1), 12, true);
+        chip.setIcon(icon);
+        chip.setIconTextGap(6);
+        chip.setOpaque(true);
+        chip.setBackground(new Color(0x1B455B));
+        chip.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(0x467280), 1, true),
+            BorderFactory.createEmptyBorder(4, 8, 4, 8)));
+        return chip;
+    }
+
+    private enum HeaderIcon implements Icon {
+        PACK, FABRIC, FORGE, NEOFORGE, QUILT, MINECRAFT, GENERIC_LOADER;
+
+        static HeaderIcon forLoader(String loader) {
+            String name = loader.toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
+            if (name.contains("neoforge")) return NEOFORGE;
+            if (name.contains("forge")) return FORGE;
+            if (name.contains("fabric")) return FABRIC;
+            if (name.contains("quilt")) return QUILT;
+            return GENERIC_LOADER;
+        }
+
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            Graphics2D g = (Graphics2D) graphics.create();
+            try {
+                g.translate(x, y);
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                draw(g);
+            } finally {
+                g.dispose();
+            }
+        }
+
+        void draw(Graphics2D g) {
+            switch (this) {
+                case PACK -> {
+                    g.setColor(new Color(0x83F3E2));
+                    g.setStroke(new BasicStroke(1.35f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g.drawLine(8, 2, 8, 14);
+                    g.drawPolyline(new int[]{6, 8, 10}, new int[]{4, 2, 4}, 3);
+                    g.drawPolyline(new int[]{3, 3, 5, 11, 13, 13}, new int[]{5, 8, 10, 10, 8, 5}, 6);
+                    g.drawPolyline(new int[]{1, 3, 5}, new int[]{7, 5, 7}, 3);
+                    g.drawPolyline(new int[]{11, 13, 15}, new int[]{7, 5, 7}, 3);
+                }
+                case FABRIC -> {
+                    fill(g, 0xD9B784, new int[]{3, 12, 14, 11, 2}, new int[]{2, 2, 5, 14, 14});
+                    fill(g, 0xFFE1AD, new int[]{3, 12, 10, 1}, new int[]{2, 2, 11, 11});
+                    fill(g, 0xA77B46, new int[]{10, 14, 12, 9}, new int[]{11, 5, 12, 14});
+                }
+                case FORGE -> fill(g, 0xC5D8E5, new int[]{1, 15, 13, 10, 10, 13, 13, 3, 3, 6, 6, 3},
+                    new int[]{4, 4, 7, 8, 10, 11, 13, 13, 11, 10, 8, 7});
+                case NEOFORGE -> {
+                    fill(g, 0xF58B43, new int[]{9, 10, 13, 14, 12, 8, 4, 2, 3, 6, 6},
+                        new int[]{1, 6, 4, 9, 13, 15, 13, 10, 7, 9, 5});
+                    fill(g, 0xFFE2A4, new int[]{8, 11, 10, 8, 6, 5}, new int[]{7, 10, 13, 14, 13, 11});
+                }
+                case QUILT -> {
+                    fill(g, 0xE2B7FF, new int[]{8, 14, 8, 2}, new int[]{1, 4, 7, 4});
+                    fill(g, 0xA98AED, new int[]{2, 8, 8, 2}, new int[]{5, 8, 14, 11});
+                    fill(g, 0xC65BDE, new int[]{8, 14, 14, 8}, new int[]{8, 5, 11, 14});
+                }
+                case MINECRAFT -> {
+                    fill(g, 0x967053, new int[]{1, 8, 8, 1}, new int[]{5, 8, 15, 11});
+                    fill(g, 0x785339, new int[]{8, 15, 15, 8}, new int[]{8, 5, 11, 15});
+                    fill(g, 0x89C65B, new int[]{8, 15, 8, 1}, new int[]{2, 5, 9, 5});
+                    fill(g, 0x559942, new int[]{1, 8, 8, 4, 1}, new int[]{5, 9, 10, 9, 7});
+                    fill(g, 0x3B7934, new int[]{8, 15, 15, 12, 8}, new int[]{9, 5, 7, 9, 10});
+                }
+                case GENERIC_LOADER -> {
+                    g.setColor(new Color(0xAFC9DD));
+                    g.drawRoundRect(2, 2, 11, 11, 3, 3);
+                    g.drawRect(5, 5, 5, 5);
+                }
+            }
+        }
+
+        private static void fill(Graphics2D g, int color, int[] x, int[] y) {
+            g.setColor(new Color(color));
+            g.fillPolygon(x, y, x.length);
+        }
+    }
+
+    private static JLabel label(String text, Color color, float size, boolean bold) {
+        JLabel label = new JLabel();
+        label.putClientProperty("html.disable", true);
+        label.setText(text);
+        label.setForeground(color);
+        label.setFont(label.getFont().deriveFont(bold ? Font.BOLD : Font.PLAIN, size));
+        return label;
+    }
+
+    private static JComponent pathLabel(String text) {
+        JTextArea area = new JTextArea(text, 0, 57);
+        area.setEditable(false);
+        area.setFocusable(false);
+        area.setOpaque(false);
+        area.setLineWrap(true);
+        area.setForeground(MUTED);
+        area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        return area;
+    }
+
+    private static JPanel section(String title) {
+        JPanel panel = new JPanel(new GridLayout(0, 1, 0, 6));
+        panel.setBackground(Color.WHITE);
+        panel.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(BORDER),
+            BorderFactory.createEmptyBorder(12, 14, 12, 14)));
+        panel.add(label(title, INK, 15, true));
+        return panel;
+    }
+
+    private static JLabel requirementBadge(String text, Color foreground, Color background) {
+        JLabel badge = label(text, foreground, 12, true);
+        badge.setOpaque(true);
+        badge.setBackground(background);
+        badge.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+        return badge;
+    }
+
+    private static JButton button(String text, String tooltip, boolean primary) {
+        JButton button = new JButton(text);
+        button.setToolTipText(tooltip);
+        button.setFont(button.getFont().deriveFont(Font.BOLD, 13f));
+        if (primary) {
+            button.setBackground(AQUA);
+            button.setForeground(Color.WHITE);
+            button.setOpaque(true);
+        }
+        button.setMargin(new Insets(7, 12, 7, 12));
+        return button;
+    }
+
+    private static int installerAction(JPanel content, boolean installed) {
+        JDialog dialog = new JDialog((Frame) null, PACK.installerTitle(), true);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        dialog.setResizable(false);
+        JButton install = button("Install / Update", "Reviews changes before installing or updating the pack.", true);
+        JButton uninstall = button("Uninstall", installed
+            ? "Reviews removal of this pack's files."
+            : "This pack has not been installed in the detected game folder.", false);
+        uninstall.setEnabled(installed);
+        JButton cancel = button("Cancel", "Closes the installer without making changes.", false);
+        JButton[] buttons = {install, uninstall, cancel};
+        int[] action = {-1};
+        for (int i = 0; i < buttons.length; i++) {
+            int choice = i;
+            buttons[i].addActionListener(event -> {
+                action[0] = choice;
+                dialog.dispose();
+            });
+        }
+        JPanel footer = new JPanel(new FlowLayout(FlowLayout.TRAILING, 8, 0));
+        footer.setOpaque(false);
+        footer.setBorder(BorderFactory.createEmptyBorder(10, 12, 16, 12));
+        footer.add(uninstall);
+        footer.add(cancel);
+        footer.add(install);
+        content.add(footer, BorderLayout.SOUTH);
+        dialog.setContentPane(content);
+        dialog.getRootPane().setDefaultButton(install);
+        dialog.getRootPane().registerKeyboardAction(event -> dialog.dispose(),
+            KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW);
+        dialog.pack();
+        dialog.setLocationRelativeTo(null);
+        dialog.setVisible(true);
+        return action[0];
+    }
+
+    private static void showModPreview() {
+        try {
+            JTabbedPane tabs = new JTabbedPane();
+            previewMods().forEach((group, entries) -> {
+                JList<String> mods = new JList<>(entries.toArray(String[]::new));
+                mods.setVisibleRowCount(16);
+                JScrollPane scroll = new JScrollPane(mods);
+                scroll.setPreferredSize(new Dimension(560, 300));
+                tabs.addTab(group + " (" + entries.size() + ")", scroll);
+                tabs.setToolTipTextAt(tabs.getTabCount() - 1, switch (group) {
+                    case "Required" -> "Mods needed to join the server.";
+                    case "Optional" -> "Mods installed according to your selected options.";
+                    default -> "Dependencies included inside other mod JARs.";
+                });
+            });
+            JOptionPane.showMessageDialog(null, tabs, "Bundled mods", JOptionPane.PLAIN_MESSAGE);
+        } catch (RuntimeException e) {
+            JOptionPane.showMessageDialog(null, e.getMessage(), "Could not read bundled mods", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private static Map<String, List<String>> previewMods() {
+        Map<String, List<String>> preview = new LinkedHashMap<>();
+        preview.put("Required", modLabels(PACK.requiredMods()));
+        preview.put("Optional", modLabels(PACK.optionalMods()));
+        preview.put("Bundled dependencies", modLabels(PACK.bundledDependencies()));
+        return preview;
+    }
+
+    private static List<String> modLabels(List<PackMod> mods) {
+        return mods.stream().map(m -> m.name() + "  " + m.version() + "  [" + m.id() + "]")
+            .sorted(String.CASE_INSENSITIVE_ORDER).toList();
+    }
+
+    private static boolean confirm(List<String> report, String title) {
+        JTextArea area = new JTextArea(String.join("\n", report), 18, 68);
+        area.setEditable(false);
+        area.setCaretPosition(0);
+        return JOptionPane.showConfirmDialog(null, new JScrollPane(area), title,
+            JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION;
+    }
+
+    private static InstallationLocation detectLocation() {
+        String os = System.getProperty("os.name");
+        String normalized = os.toLowerCase(Locale.ROOT);
+        Path home = Path.of(System.getProperty("user.home"));
+        Path launcherSettingsRoot = home;
+        Path launcher;
+        if (normalized.startsWith("windows")) {
+            os = "Windows";
+            String appData = System.getenv("APPDATA");
+            launcherSettingsRoot = appData == null || appData.isBlank() ? home.resolve("AppData/Roaming") : Path.of(appData);
+            launcher = launcherSettingsRoot.resolve(".minecraft");
+        } else if (normalized.startsWith("mac") || normalized.equals("darwin")) {
+            os = "macOS";
+            launcher = home.resolve("Library/Application Support/minecraft");
+        } else {
+            launcher = home.resolve(".minecraft");
+        }
+        launcher = launcher.toAbsolutePath().normalize();
+        Path game = detectGameFolder(launcher).toAbsolutePath().normalize();
+        InstallationLocation standard = new InstallationLocation(os, "Standard Minecraft", launcher, game);
+        Path settings = launcherSettingsRoot.resolve(".tlauncher/tlauncher-2.0.properties");
+        Optional<InstallationLocation> tlauncher = detectTLauncher(os, launcher, settings);
+        if (tlauncher.isPresent()) {
+            InstallationLocation alternate = tlauncher.get();
+            if (hasInstallRecord(alternate.game()) || !hasInstallRecord(game)
+                    && (launcher.equals(alternate.launcher()) || loaderEvidence(game) == LoaderEvidence.MISSING)) return alternate;
+        }
+        return standard;
+    }
+
+    private static InstallationLocation requestedLocation(String[] args) throws IOException {
+        if (args.length == 0) return detectLocation();
+        if (args.length != 2 || !args[0].equals("--game-dir"))
+            throw new IOException("Usage: java -jar Triton-ModPack-Installer.jar [--game-dir <folder>]");
+        Path game = Path.of(args[1]).toAbsolutePath().normalize();
+        if (!Files.isDirectory(game)) throw new IOException("Game folder does not exist: " + game);
+        return new InstallationLocation(System.getProperty("os.name"), "Explicit game folder", game, game);
+    }
+
+    private static Optional<InstallationLocation> detectTLauncher(String os, Path standard, Path settings) {
+        if (!Files.isRegularFile(settings)) return Optional.empty();
+        Properties properties = new Properties();
+        try (InputStream input = Files.newInputStream(settings)) {
+            properties.load(input);
+            Path launcher = standard;
+            String configured = properties.getProperty("minecraft.gamedir", "").strip();
+            if (!configured.isEmpty()) {
+                Path path = Path.of(configured);
+                if (!path.isAbsolute()) return Optional.empty();
+                launcher = path.normalize();
+            }
+            String selected = properties.getProperty("login.version.game", "").strip();
+            Path game = detectGameFolder(launcher).toAbsolutePath().normalize();
+            if (matchingProfile(launcher, selected)) {
+                Path isolated = launcher.resolve("versions").resolve(selected);
+                if (hasInstallRecord(isolated) || Files.isRegularFile(isolated.resolve(".mrpack-files.json")))
+                    game = isolated;
+            }
+            return Optional.of(new InstallationLocation(os, "TLauncher", launcher, game));
+        } catch (IOException | RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
+    private static Path detectGameFolder(Path launcher) {
+        try {
+            JsonObject profiles = object(launcher.resolve("launcher_profiles.json")).getAsJsonObject("profiles");
+            if (profiles.has(PACK.id())) {
+                JsonObject profile = profiles.getAsJsonObject(PACK.id());
+                if (profile.has("gameDir")) {
+                    Path path = Path.of(profile.get("gameDir").getAsString());
+                    if (path.isAbsolute()) return path;
+                }
+            }
+            return profiles.entrySet().stream().map(entry -> entry.getValue().getAsJsonObject())
+                .filter(p -> p.has("gameDir") && p.has("lastVersionId")
+                    && matchingProfile(launcher, p.get("lastVersionId").getAsString()))
+                .sorted(Comparator.comparing((JsonObject p) -> p.has("lastUsed") ? p.get("lastUsed").getAsString() : "").reversed())
+                .map(p -> Path.of(p.get("gameDir").getAsString()))
+                .filter(Path::isAbsolute).findFirst().orElse(launcher);
+        } catch (IOException | RuntimeException e) {
+            return launcher;
+        }
+    }
+
+    private static boolean matchingProfile(Path launcher, String version) {
+        return !version.isBlank() && version.indexOf('/') < 0 && version.indexOf('\\') < 0
+            && version.indexOf(':') < 0 && !version.equals(".") && !version.equals("..")
+            && !loaderLibraries(launcher.resolve("versions").resolve(version).resolve(version + ".json")).isEmpty();
+    }
+
+    private static String loaderInstallMessage() {
+        return "Install " + PACK.modLoader() + " " + PACK.modLoaderVersion() + " for Minecraft "
+            + PACK.minecraftVersion() + " first. Launch it once in the detected game folder, then reopen this installer.";
+    }
+
+    private static LoaderEvidence loaderEvidence(Path game) {
+        if (installedLoaderProfile(game).isPresent()) return LoaderEvidence.INSTALLED_FILES;
+        if (latestLaunchMatches(game)) return LoaderEvidence.LAST_LAUNCH;
+        return LoaderEvidence.MISSING;
+    }
+
+    private static boolean latestLaunchMatches(Path game) {
+        HeaderIcon type = HeaderIcon.forLoader(PACK.modLoader());
+        Path log = game.resolve("logs").resolve("latest.log");
+        try (InputStream input = Files.newInputStream(log)) {
+            String startup = new String(input.readNBytes(262_144), StandardCharsets.UTF_8);
+            for (String line : startup.lines().toList()) {
+                if (type == HeaderIcon.FABRIC || type == HeaderIcon.QUILT) {
+                    var match = LOADER_START.matcher(line);
+                    if (match.find())
+                        return PACK.minecraftVersion().equals(match.group(1))
+                            && type.name().equalsIgnoreCase(match.group(2))
+                            && PACK.modLoaderVersion().equals(match.group(3));
+                } else if ((type == HeaderIcon.FORGE || type == HeaderIcon.NEOFORGE)
+                        && MODLAUNCHER_START.matcher(line).find()) {
+                    String option = type == HeaderIcon.FORGE ? "--fml.forgeVersion" : "--fml.neoForgeVersion";
+                    return PACK.minecraftVersion().equals(logArgument(line, "--fml.mcVersion"))
+                        && PACK.modLoaderVersion().equals(logArgument(line, option));
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private static String logArgument(String line, String option) {
+        var match = Pattern.compile("(?:\\[|,\\s*)" + Pattern.quote(option) + ",\\s*([^,\\]\\s]+)").matcher(line);
+        return match.find() ? match.group(1) : "";
+    }
+
+    private static Optional<String> installedLoaderProfile(Path launcher) {
+        try (var versions = Files.list(launcher.resolve("versions"))) {
+            return versions.filter(Files::isDirectory)
+                .sorted(Comparator.comparing(folder -> !folder.getFileName().toString().equals(PACK.loaderProfile())))
+                .map(folder -> folder.getFileName().toString())
+                .filter(id -> loaderLibraries(launcher.resolve("versions").resolve(id).resolve(id + ".json"))
+                    .stream().anyMatch(library -> installedLoaderArtifact(launcher, library)))
+                .findFirst();
+        } catch (IOException | RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
+    private static List<JsonObject> loaderLibraries(Path file) {
+        if (!Files.isRegularFile(file)) return List.of();
+        try {
+            JsonObject version = object(file);
+            if (!PACK.minecraftVersion().equals(string(version, "inheritsFrom")) || !version.has("libraries"))
+                return List.of();
+            List<JsonObject> matches = new ArrayList<>();
+            for (JsonElement library : version.getAsJsonArray("libraries")) {
+                JsonObject entry = library.getAsJsonObject();
+                if (matchesLoaderCoordinate(string(entry, "name"))) matches.add(entry);
+            }
+            return matches;
+        } catch (IOException | RuntimeException ignored) {
+            return List.of();
+        }
+    }
+
+    private static boolean matchesLoaderCoordinate(String coordinate) {
+        String[] parts = coordinate.split(":");
+        if (parts.length < 3 || parts.length > 4
+                || !Arrays.stream(parts).allMatch(part -> part.matches("[a-zA-Z0-9_+-][a-zA-Z0-9._+-]*")))
+            return false;
+        String artifact = parts[0] + ":" + parts[1];
+        String version = PACK.modLoaderVersion();
+        return switch (HeaderIcon.forLoader(PACK.modLoader())) {
+            case FABRIC -> artifact.equals("net.fabricmc:fabric-loader") && parts[2].equals(version);
+            case QUILT -> artifact.equals("org.quiltmc:quilt-loader") && parts[2].equals(version);
+            case FORGE -> artifact.equals("net.minecraftforge:forge")
+                && (parts[2].equals(version) || parts[2].equals(PACK.minecraftVersion() + "-" + version));
+            case NEOFORGE -> artifact.equals("net.neoforged:neoforge") && parts[2].equals(version);
+            default -> false;
+        };
+    }
+
+    private static boolean installedLoaderArtifact(Path launcher, JsonObject library) {
+        try {
+            String[] coordinate = string(library, "name").split(":");
+            String suffix = coordinate.length == 4 ? "-" + coordinate[3] : "";
+            String path = coordinate[0].replace('.', '/') + "/" + coordinate[1] + "/" + coordinate[2]
+                + "/" + coordinate[1] + "-" + coordinate[2] + suffix + ".jar";
+            JsonObject downloads = library.getAsJsonObject("downloads");
+            JsonObject artifact = downloads == null ? null : downloads.getAsJsonObject("artifact");
+            String sha1 = "";
+            if (artifact != null) {
+                if (!string(artifact, "path").isBlank()) path = string(artifact, "path");
+                sha1 = string(artifact, "sha1");
+            }
+            Path file = safePath(launcher.resolve("libraries"), path);
+            if (!Files.isRegularFile(file)) return false;
+            if (!sha1.isEmpty() && !sha1.equalsIgnoreCase(HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-1").digest(Files.readAllBytes(file))))) return false;
+            try (ZipFile jar = new ZipFile(file.toFile())) {
+                return switch (HeaderIcon.forLoader(PACK.modLoader())) {
+                    case FABRIC -> validLoaderClass(jar, "net/fabricmc/loader/api/FabricLoader.class")
+                        && embeddedLoaderVersion(jar, "fabric.mod.json", null, "fabricloader");
+                    case QUILT -> validLoaderClass(jar, "org/quiltmc/loader/api/QuiltLoader.class")
+                        && embeddedLoaderVersion(jar, "quilt.mod.json", "quilt_loader", "quilt_loader");
+                    case FORGE -> validLoaderClass(jar, "net/minecraftforge/common/MinecraftForge.class") || !sha1.isEmpty();
+                    case NEOFORGE -> validLoaderClass(jar, "net/neoforged/neoforge/common/NeoForge.class") || !sha1.isEmpty();
+                    default -> false;
+                };
+            }
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean validLoaderClass(ZipFile jar, String name) throws IOException {
+        ZipEntry entry = jar.getEntry(name);
+        if (entry == null) return false;
+        try (var input = new DataInputStream(jar.getInputStream(entry))) {
+            return input.readInt() == 0xCAFEBABE;
+        }
+    }
+
+    private static boolean embeddedLoaderVersion(ZipFile jar, String name, String section, String id) throws IOException {
+        ZipEntry entry = jar.getEntry(name);
+        if (entry == null) return false;
+        try (var reader = new InputStreamReader(jar.getInputStream(entry), StandardCharsets.UTF_8)) {
+            JsonObject metadata = JsonParser.parseReader(reader).getAsJsonObject();
+            if (section != null) metadata = metadata.getAsJsonObject(section);
+            return id.equals(string(metadata, "id")) && PACK.modLoaderVersion().equals(string(metadata, "version"));
+        }
+    }
+
+    private static String string(JsonObject object, String key) {
+        JsonElement element = object.get(key);
+        return element == null || !element.isJsonPrimitive() ? "" : element.getAsString();
+    }
+
+    private static String readInstalledVersion(Path game) throws IOException {
+        Path marker = safePath(game, VERSION_FILE);
+        if (Files.isRegularFile(marker)) {
+            String version = Files.readString(marker).strip();
+            if (!version.matches("\\d+\\.\\d+\\.\\d+")) throw new IOException("Invalid version in " + marker);
+            return version;
+        }
+        Path state = safePath(game, STATE);
+        if (!Files.isRegularFile(state)) return null;
+        JsonObject legacy = object(state);
+        return legacy.has("version") ? legacy.get("version").getAsString() : null;
+    }
+
+    private static String installedVersionLabel(String installed) {
+        if (installed == null) return "Installed version: Not installed";
+        int comparison = compareVersion(installed, PACK.version());
+        String status = comparison < 0 ? " (update available)" : comparison > 0 ? " (newer than this installer)" : " (up to date)";
+        return "Installed version: " + installed + status;
+    }
+
+    private static Color installedVersionColor(String installed) {
+        if (installed == null) return YELLOW;
+        int comparison = compareVersion(installed, PACK.version());
+        return comparison == 0 ? GREEN : comparison < 0 ? RED : INK;
+    }
+
+    private static Plan plan(Path game, Choices options) throws Exception {
+        game = game.toAbsolutePath().normalize();
+        if (loaderEvidence(game) == LoaderEvidence.MISSING) throw new IOException(loaderInstallMessage());
+        if (Files.exists(game) && !Files.isDirectory(game)) throw new IOException("The game path must be a folder.");
+        String version = PACK.version();
+        JsonObject old = Files.exists(game.resolve(STATE)) ? object(game.resolve(STATE)) : new JsonObject();
+        String installed = readInstalledVersion(game);
+        if (old.has("version") && (installed == null
+                || compareVersion(old.get("version").getAsString(), installed) > 0))
+            installed = old.get("version").getAsString();
+        if (installed != null && compareVersion(version, installed) < 0)
+            throw new IOException("Pack " + installed + " is already installed. This bundle (" + version + ") is older.");
+        Map<String, String> previous = new TreeMap<>();
+        if (old.has("files")) old.getAsJsonObject("files").entrySet().forEach(e -> previous.put(e.getKey(), e.getValue().getAsString()));
+
+        Map<String, byte[]> files = new TreeMap<>();
+        if (PACK.formatVersion() == 2) {
+            try (ZipFile zip = new ZipFile(assets.toFile())) {
+                readAssetFiles(zip, PACK.requiredFiles(), PACK.requiredMods(), null, files);
+                readAssetFiles(zip, PACK.optionalFiles(), PACK.optionalMods(), options, files);
+            }
+        } else {
+            readPack(PACK.baseArchive(), PACK.requiredMods(), null, files);
+            readPack(PACK.optionalArchive(), PACK.optionalMods(), options, files);
+        }
+        byte[] settings = files.remove("resource-pack-options.txt");
+        byte[] bindings = files.remove("keybind-options.txt");
+        if (settings != null || bindings != null) {
+            String existing = Files.isRegularFile(game.resolve("options.txt"))
+                ? Files.readString(game.resolve("options.txt")) : "";
+            String updated = settings == null ? existing
+                : resourceOptions(existing, new String(settings, StandardCharsets.UTF_8), files);
+            if (bindings != null) {
+                for (String line : new String(bindings, StandardCharsets.UTF_8).lines().toList()) {
+                    if (line.startsWith("key_") && line.indexOf(':') > 4) updated = applyOptionLine(updated, line);
+                }
+            }
+            if (!updated.equals(existing)) files.put("options.txt", updated.getBytes(StandardCharsets.UTF_8));
+        }
+        Map<String, Path> replacements = new TreeMap<>();
+        List<String> report = new ArrayList<>();
+        report.add("Pack " + (installed == null ? "not installed" : installed) + " -> " + version);
+        report.add("Game folder: " + game);
+        report.add("");
+        Map<String, String> desired = new HashMap<>();
+        for (var entry : files.entrySet()) {
+            if (!isMod(entry.getKey())) continue;
+            Mod mod = mod(entry.getValue());
+            if (desired.put(mod.id(), entry.getKey()) != null) throw new IOException("Duplicate mod in pack: " + mod.id());
+        }
+        Path modFolder = game.resolve("mods");
+        Set<String> installedIds = new HashSet<>();
+        Map<String, List<String>> installedVersions = new HashMap<>();
+        if (Files.isDirectory(modFolder)) try (var stream = Files.list(modFolder)) {
+            for (Path jar : stream.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".jar")).sorted().toList()) {
+                Mod mod;
+                try { mod = mod(Files.readAllBytes(jar)); }
+                catch (IOException | RuntimeException e) { continue; }
+                String relative = "mods/" + jar.getFileName();
+                if (PACK.shaderRequirements().contains(mod.id()) && !desired.containsKey(mod.id()))
+                    previous.remove(relative);
+                String expected = desired.get(mod.id());
+                if (expected != null && !expected.equals(relative)) {
+                    if (files.containsKey(relative)) throw new IOException("Conflicting pack filename: " + relative);
+                    replacements.put(relative, jar);
+                    report.add("Back up and replace " + jar.getFileName());
+                } else if (expected == null && !ownedUnchanged(previous, relative, jar)) {
+                    installedIds.addAll(mod.provides());
+                    collectVersions(mod, installedVersions);
+                }
+            }
+        }
+        if (options.shaders()) {
+            var problems = shaderRequirements(installedVersions).warning();
+            if (problems.isPresent()) throw new IOException("Shaders: " + problems.get());
+        }
+        if (PACK.modCompatibility() != null) {
+            for (var entry : new TreeMap<>(PACK.modCompatibility()).entrySet()) {
+                if (!desired.containsKey(entry.getKey()) && !installedIds.contains(entry.getKey())) continue;
+                for (var requirement : new TreeMap<>(entry.getValue()).entrySet()) {
+                    var versions = installedVersions.get(requirement.getKey());
+                    if (versions != null && !versionsMatch(versions, requirement.getValue()))
+                        throw new IOException(modName(entry.getKey()) + " is incompatible with installed "
+                            + modName(requirement.getKey()) + " " + String.join(", ", versions)
+                            + ". Use " + versionLabel(requirement.getKey(), requirement.getValue())
+                            + " or leave " + modName(entry.getKey()) + " out of this installation.");
+                }
+            }
+        }
+        Set<String> provided = new HashSet<>(Set.of("minecraft", "java", "fabricloader"));
+        provided.addAll(installedIds);
+        Set<String> required = new TreeSet<>();
+        for (var entry : files.entrySet()) {
+            String name = entry.getKey();
+            Path destination = safePath(game, name);
+            if (isMod(name)) {
+                Mod mod = mod(entry.getValue());
+                provided.addAll(mod.provides());
+                required.addAll(mod.needs());
+            }
+            if (!Files.exists(destination)) report.add("Add " + name);
+            else if (!hash(entry.getValue()).equals(hash(Files.readAllBytes(destination)))) {
+                if (isMod(name) && !ownedUnchanged(previous, name, destination)) {
+                    replacements.put(name, destination);
+                    report.add("Back up and replace " + name);
+                } else if (canWrite(name, previous, destination, options.replaceConfigs())) report.add("Update " + name);
+                else report.add("Keep existing " + name);
+            } else if (isMod(name)) report.add("Already installed " + name);
+        }
+        required.removeAll(provided);
+        if (!required.isEmpty()) throw new IOException("Missing required mod IDs: " + String.join(", ", required));
+        for (String name : previous.keySet()) {
+            if (!files.containsKey(name) && removeUnselected(name, options)
+                && ownedUnchanged(previous, name, safePath(game, name)))
+                report.add("Remove previously installed " + name);
+        }
+        return new Plan(game, version, options, files, previous, replacements, report);
+    }
+
+    private static InputStream asset(String name) throws IOException {
+        ZipFile zip = new ZipFile(assets.toFile());
+        ZipEntry entry = zip.getEntry(name);
+        if (entry == null || entry.isDirectory()) {
+            zip.close();
+            throw new IOException("Missing " + name + " in " + assets.getFileName());
+        }
+        try {
+            return new FilterInputStream(zip.getInputStream(entry)) {
+                @Override public void close() throws IOException {
+                    try { super.close(); } finally { zip.close(); }
+                }
+            };
+        } catch (IOException | RuntimeException e) {
+            zip.close();
+            throw e;
+        }
+    }
+
+    private static OptionalContent detectOptionalContent() throws IOException {
+        boolean resources = false;
+        boolean shaders = false;
+        if (PACK.formatVersion() == 2) {
+            try (ZipFile zip = new ZipFile(assets.toFile())) {
+                for (String name : PACK.optionalFiles()) {
+                    ZipEntry entry = zip.getEntry(name);
+                    if (entry == null || entry.isDirectory()) continue;
+                    resources |= name.startsWith("resourcepacks/");
+                    shaders |= name.startsWith("shaderpacks/") && !name.endsWith(".txt");
+                }
+            }
+            return new OptionalContent(resources, shaders);
+        }
+        if (PACK.optionalArchive() == null) return new OptionalContent(false, false);
+        try (ZipInputStream zip = new ZipInputStream(asset(PACK.optionalArchive()))) {
+            for (ZipEntry entry; (entry = zip.getNextEntry()) != null && !(resources && shaders);) {
+                if (entry.isDirectory()) continue;
+                String name = entry.getName();
+                resources |= name.startsWith("resourcepacks/");
+                shaders |= name.startsWith("shaderpacks/") && !name.endsWith(".txt");
+            }
+        }
+        return new OptionalContent(resources, shaders);
+    }
+
+    private static void readAssetFiles(ZipFile zip, List<String> names, List<PackMod> mods,
+                                       Choices options, Map<String, byte[]> files) throws IOException {
+        Map<String, PackMod> expected = new HashMap<>();
+        for (PackMod mod : mods)
+            if (expected.put(mod.path(), mod) != null) throw new IOException("Duplicate mod in manifest: " + mod.path());
+        for (String name : names) {
+            if (!allowed(name)) throw new IOException("Invalid asset path in manifest: " + name);
+            ZipEntry entry = zip.getEntry(name);
+            if (entry == null || entry.isDirectory()) throw new IOException("Missing asset: " + name);
+            PackMod listed = isMod(name) ? expected.remove(name) : null;
+            if (isMod(name) && listed == null) throw new IOException("Unlisted mod in assets: " + name);
+            if (options != null && !selected(name, options)) continue;
+            try (InputStream input = zip.getInputStream(entry)) {
+                byte[] data = input.readAllBytes();
+                if (listed != null) {
+                    Mod actual = mod(data);
+                    if (!listed.id().equals(actual.id()) || !listed.version().equals(actual.version()))
+                        throw new IOException("Mod does not match manifest: " + name);
+                }
+                if (files.putIfAbsent(name, data) != null) throw new IOException("Duplicate asset: " + name);
+            }
+        }
+        if (!expected.isEmpty()) throw new IOException("Mods missing from assets: " + expected.keySet());
+    }
+
+    private static boolean hasInstallRecord(Path game) {
+        return Files.isRegularFile(game.resolve(STATE), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private static ShaderCheck checkShaders(Path game) {
+        if (!optionalContent.shaders() || PACK.shaderRequirements().isEmpty())
+            return new ShaderCheck(List.of(), List.of(), false);
+        Map<String, List<String>> versions = new HashMap<>();
+        try {
+            Path folder = game.resolve("mods");
+            if (Files.isDirectory(folder)) try (var jars = Files.list(folder)) {
+                for (Path jar : jars.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString().endsWith(".jar")).toList()) {
+                    try {
+                        collectVersions(mod(Files.readAllBytes(jar)), versions);
+                    } catch (IOException | RuntimeException ignored) {
+                        // Unreadable and non-Fabric JARs cannot satisfy the requirement.
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            return new ShaderCheck(List.of(), List.of(), true);
+        }
+        return shaderRequirements(versions);
+    }
+
+    private static ShaderCheck shaderRequirements(Map<String, List<String>> installed) {
+        List<String> required = new ArrayList<>();
+        List<String> missing = new ArrayList<>();
+        for (String id : new TreeSet<>(PACK.shaderRequirements())) {
+            Set<String> versions = PACK.shaderVersions() == null ? Set.of()
+                : PACK.shaderVersions().getOrDefault(id, Set.of());
+            String label = versionLabel(id, versions);
+            required.add(label);
+            var found = installed.get(id);
+            if (found == null || !versionsMatch(found, versions)) missing.add(label);
+        }
+        return new ShaderCheck(required, missing, false);
+    }
+
+    private static void collectVersions(Mod mod, Map<String, List<String>> versions) {
+        versions.computeIfAbsent(mod.id(), ignored -> new ArrayList<>()).add(mod.version());
+        for (Mod nested : mod.embedded()) collectVersions(nested, versions);
+    }
+
+    private static boolean versionsMatch(List<String> found, Set<String> allowed) {
+        return found.size() == 1 && (allowed.isEmpty() || allowed.contains(found.get(0).split("\\+", 2)[0]));
+    }
+
+    private static String versionLabel(String id, Set<String> versions) {
+        return modName(id) + (versions.isEmpty() ? "" : " " + String.join(" or ", new TreeSet<>(versions)));
+    }
+
+    private static String modName(String id) {
+        return id.isEmpty() ? id : id.substring(0, 1).toUpperCase(Locale.ROOT) + id.substring(1);
+    }
+
+    private static void readPack(String filename, List<PackMod> mods, Choices options,
+                                 Map<String, byte[]> files) throws IOException {
+        if (filename == null && mods.isEmpty()) return;
+        Map<String, PackMod> expected = new HashMap<>();
+        for (PackMod mod : mods)
+            if (expected.put(mod.path(), mod) != null) throw new IOException("Duplicate mod in manifest: " + mod.path());
+        try (ZipInputStream zip = new ZipInputStream(asset(filename))) {
+                for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                    String name = entry.getName();
+                    if (entry.isDirectory() || !allowed(name)) continue;
+                    PackMod listed = isMod(name) ? expected.remove(name) : null;
+                    if (isMod(name) && listed == null) throw new IOException("Unlisted mod in pack: " + name);
+                    if (options != null && !selected(name, options)) continue;
+                    byte[] data = zip.readAllBytes();
+                    if (listed != null) {
+                        Mod actual = mod(data);
+                        if (!listed.id().equals(actual.id()) || !listed.version().equals(actual.version()))
+                            throw new IOException("Mod does not match manifest: " + name);
+                    }
+                    if (files.putIfAbsent(name, data) != null)
+                        throw new IOException("Duplicate file in pack: " + name);
+                }
+        }
+        if (!expected.isEmpty()) throw new IOException("Mods missing from " + filename + ": " + expected.keySet());
+    }
+
+    private static boolean allowed(String name) {
+        return name.equals("resource-pack-options.txt") || name.equals("keybind-options.txt") || name.equals("diorama/config.json")
+            || name.startsWith("mods/") || name.startsWith("config/")
+            || name.startsWith("resourcepacks/") || name.startsWith("shaderpacks/");
+    }
+
+    private static boolean selected(String name, Choices options) {
+        if (name.equals("keybind-options.txt")) return options.keybinds();
+        if (name.startsWith("resourcepacks/") || name.equals("resource-pack-options.txt")) return options.resources();
+        if (name.startsWith("shaderpacks/")) return options.shaders();
+        if (PACK.sharedVisualFiles().contains(name)) return options.shaders() || options.extras();
+        if (PACK.shaderFiles().contains(name)) return options.shaders();
+        if (PACK.resourceFiles().contains(name)) return options.resources() || options.extras();
+        return options.extras();
+    }
+
+    private static String resourceOptions(String existing, String preset, Map<String, byte[]> files) {
+        String result = existing;
+        for (String line : preset.lines().toList()) {
+            if (!line.startsWith("resourcePacks:") && !line.startsWith("incompatibleResourcePacks:")) continue;
+            String key = line.substring(0, line.indexOf(':') + 1);
+            String value = line.substring(key.length());
+            if (key.equals("resourcePacks:")) {
+                JsonArray selected = new JsonArray();
+                for (JsonElement element : JsonParser.parseString(value).getAsJsonArray()) {
+                    String id = element.getAsString();
+                    String mod = id.split(":", 2)[0];
+                    if (id.equals("vanilla") || id.startsWith("file/")
+                            || files.keySet().stream().anyMatch(x -> x.startsWith("mods/" + mod + "-")))
+                        selected.add(id);
+                }
+                value = selected.toString();
+            }
+            result = applyOptionLine(result, key + value);
+        }
+        return result;
+    }
+
+    private static String applyOptionLine(String existing, String line) {
+        String key = line.substring(0, line.indexOf(':') + 1);
+        var current = Pattern.compile("(?m)^" + Pattern.quote(key) + "[^\\r\\n]*").matcher(existing);
+        if (current.find()) return current.replaceAll(java.util.regex.Matcher.quoteReplacement(line));
+        String newline = existing.contains("\r\n") ? "\r\n" : "\n";
+        if (!existing.isEmpty() && !existing.endsWith("\n") && !existing.endsWith("\r")) existing += newline;
+        return existing + line + newline;
+    }
+
+    private static void install(Plan plan) throws Exception {
+        if (loaderEvidence(plan.game()) == LoaderEvidence.MISSING) throw new IOException(loaderInstallMessage());
+        Path game = plan.game();
+        JsonObject before = Files.isRegularFile(game.resolve(STATE)) ? object(game.resolve(STATE)) : new JsonObject();
+        JsonObject backups = before.has("backups") ? before.getAsJsonObject("backups") : new JsonObject();
+        Path backup = game.resolve("tritons-pack-backup").resolve(Long.toString(System.currentTimeMillis()));
+        for (var replacement : plan.replacements().entrySet()) {
+            Path source = replacement.getValue();
+            if (!Files.isRegularFile(source)) throw new IOException("The mods folder changed after review. Run the installer again.");
+            Path destination = safePath(backup, replacement.getKey());
+            Files.createDirectories(destination.getParent());
+            Files.move(source, destination);
+            if (!plan.previous().containsKey(replacement.getKey()) && !backups.has(replacement.getKey()))
+                backups.addProperty(replacement.getKey(), game.relativize(destination).toString().replace('\\', '/'));
+        }
+        Map<String, String> updated = new TreeMap<>();
+        for (var entry : plan.files().entrySet()) {
+            String name = entry.getKey();
+            Path path = safePath(game, name);
+            String desired = hash(entry.getValue());
+            if (canWrite(name, plan.previous(), path, plan.choices().replaceConfigs())) {
+                if (!Files.exists(path) || !desired.equals(hash(Files.readAllBytes(path)))) write(path, entry.getValue());
+                if (!name.equals("options.txt")) updated.put(name, desired);
+            } else if (plan.previous().containsKey(name)) updated.put(name, plan.previous().get(name));
+        }
+        for (String name : plan.previous().keySet()) {
+            if (!plan.files().containsKey(name)) {
+                if (removeUnselected(name, plan.choices())) {
+                    Path path = safePath(game, name);
+                    if (ownedUnchanged(plan.previous(), name, path)) Files.delete(path);
+                } else {
+                    updated.put(name, plan.previous().get(name));
+                }
+            }
+        }
+        JsonObject state = new JsonObject();
+        state.addProperty("version", plan.version());
+        state.add("files", JSON.toJsonTree(updated));
+        state.add("backups", backups);
+        if (plan.choices().resources() && plan.files().containsKey("options.txt")) {
+            JsonObject optionLines = new JsonObject();
+            new String(plan.files().get("options.txt"), StandardCharsets.UTF_8).lines()
+                .filter(s -> s.startsWith("resourcePacks:") || s.startsWith("incompatibleResourcePacks:"))
+                .forEach(s -> optionLines.addProperty(s.substring(0, s.indexOf(':') + 1), s));
+            state.add("optionLines", optionLines);
+        } else if (Files.isRegularFile(game.resolve(STATE))) {
+            JsonElement oldOptions = object(game.resolve(STATE)).get("optionLines");
+            if (oldOptions != null) state.add("optionLines", oldOptions);
+        }
+        write(game.resolve(STATE), JSON.toJson(state).getBytes(StandardCharsets.UTF_8));
+        write(safePath(game, VERSION_FILE), (plan.version() + "\n").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Removal planRemoval(Path game, Path launcher, boolean removeEdits) throws Exception {
+        game = game.toAbsolutePath().normalize();
+        launcher = launcher.toAbsolutePath().normalize();
+        if (!Files.isRegularFile(game.resolve(STATE)))
+            throw new IOException("This game folder has no install record for " + PACK.name() + ".");
+        JsonObject state = object(game.resolve(STATE));
+        Map<String, String> previous = new TreeMap<>();
+        state.getAsJsonObject("files").entrySet().forEach(e -> previous.put(e.getKey(), e.getValue().getAsString()));
+        List<String> files = new ArrayList<>();
+        List<String> report = new ArrayList<>();
+        report.add("Remove pack " + state.get("version").getAsString() + " from " + game);
+        report.add("");
+        for (String name : previous.keySet()) {
+            if (!allowed(name) || name.equals("resource-pack-options.txt") || name.equals("keybind-options.txt"))
+                throw new IOException("Invalid managed file in install record: " + name);
+            Path path = safePath(game, name);
+            if (ownedUnchanged(previous, name, path) || removeEdits && isConfig(name) && Files.isRegularFile(path)) {
+                files.add(name);
+                report.add("Remove " + name);
+            } else if (Files.exists(path)) report.add("Keep modified " + name);
+        }
+        Map<String, String> restores = new TreeMap<>();
+        if (state.has("backups")) for (var entry : state.getAsJsonObject("backups").entrySet()) {
+            String name = entry.getKey();
+            String source = entry.getValue().getAsString();
+            if (!isMod(name) || !source.startsWith("tritons-pack-backup/"))
+                throw new IOException("Invalid backup entry: " + name);
+            if (Files.isRegularFile(safePath(game, source)) && (files.contains(name) || !Files.exists(safePath(game, name)))) {
+                restores.put(name, source);
+                report.add("Restore " + name);
+            }
+        }
+        return new Removal(game, launcher, files, restores, report);
+    }
+
+    private static void uninstall(Removal removal) throws IOException {
+        Path game = removal.game();
+        Path statePath = game.resolve(STATE);
+        JsonObject state = object(statePath);
+        for (String name : removal.files()) Files.deleteIfExists(safePath(game, name));
+        for (var entry : removal.restores().entrySet()) {
+            Files.move(safePath(game, entry.getValue()), safePath(game, entry.getKey()));
+        }
+        Path options = game.resolve("options.txt");
+        if (state.has("optionLines") && Files.isRegularFile(options)) {
+            String original = Files.readString(options);
+            var remaining = new ArrayList<String>();
+            for (String line : original.lines().toList()) {
+                if (!line.startsWith("resourcePacks:")) {
+                    remaining.add(line);
+                    continue;
+                }
+                JsonArray enabled = new JsonArray();
+                for (JsonElement element : JsonParser.parseString(line.substring("resourcePacks:".length())).getAsJsonArray()) {
+                    String id = element.getAsString();
+                    if (!id.startsWith("file/") || !removal.files().contains("resourcepacks/" + id.substring(5)))
+                        enabled.add(id);
+                }
+                remaining.add("resourcePacks:" + enabled);
+            }
+            String updated = String.join("\n", remaining) + "\n";
+            if (!original.equals(updated)) write(options, updated.getBytes(StandardCharsets.UTF_8));
+        }
+        removeLegacyProfile(removal.launcher(), game);
+        Path marker = safePath(game, VERSION_FILE);
+        if (Files.isRegularFile(marker) && Files.readString(marker).strip().equals(state.get("version").getAsString()))
+            Files.delete(marker);
+        Files.delete(statePath);
+    }
+
+    private static void removeLegacyProfile(Path launcher, Path game) throws IOException {
+        Path profiles = launcher.resolve("launcher_profiles.json");
+        if (!Files.isRegularFile(profiles)) return;
+        JsonObject all;
+        JsonObject entries;
+        try {
+            all = object(profiles);
+            entries = all.getAsJsonObject("profiles");
+            if (entries == null || !entries.has(PACK.id())) return;
+            JsonObject profile = entries.getAsJsonObject(PACK.id());
+            if (!game.toString().equals(string(profile, "gameDir"))
+                    || !PACK.name().equals(string(profile, "name"))
+                    || !"custom".equals(string(profile, "type"))) return;
+        } catch (IOException | RuntimeException e) {
+            return;
+        }
+        entries.remove(PACK.id());
+        write(profiles, JSON.toJson(all).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static boolean removeUnselected(String name, Choices options) {
+        return !isConfig(name) || options.replaceConfigs()
+            || (PACK.formatVersion() >= 2 && !PACK.requiredFiles().contains(name) && !PACK.optionalFiles().contains(name));
+    }
+
+    private static boolean canWrite(String name, Map<String, String> previous, Path path, boolean replaceConfigs) throws Exception {
+        return !Files.exists(path) || name.equals("options.txt")
+            || (isConfig(name) ? replaceConfigs : ownedUnchanged(previous, name, path));
+    }
+
+    private static boolean ownedUnchanged(Map<String, String> previous, String name, Path path) throws Exception {
+        return previous.containsKey(name) && Files.isRegularFile(path)
+            && previous.get(name).equals(hash(Files.readAllBytes(path)));
+    }
+
+    private static Path safePath(Path root, String name) throws IOException {
+        Path path = root.resolve(name).normalize();
+        if (!path.startsWith(root) || path.equals(root) || !root.relativize(path).toString().replace('\\', '/').equals(name))
+            throw new IOException("Unsafe pack path: " + name);
+        for (Path current = path; !current.equals(root); current = current.getParent()) {
+            if (Files.isSymbolicLink(current)) throw new IOException("Symbolic link inside game folder: " + current);
+        }
+        return path;
+    }
+
+    private static Mod mod(byte[] jar) throws IOException {
+        Map<String, byte[]> nested = new HashMap<>();
+        JsonObject meta = null;
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(jar))) {
+            for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                String name = entry.getName();
+                if (name.equals("fabric.mod.json"))
+                    meta = JsonParser.parseString(new String(zip.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
+                else if (name.endsWith(".jar")) nested.put(name, zip.readAllBytes());
+            }
+        }
+        if (meta == null) throw new IOException("Missing Fabric mod metadata.");
+        String id = meta.get("id").getAsString();
+        String nameLabel = meta.has("name") ? meta.get("name").getAsString() : id;
+        String version = meta.get("version").getAsString();
+        Set<String> provides = new HashSet<>(Set.of(id));
+        Set<String> needs = new HashSet<>();
+        List<Mod> embedded = new ArrayList<>();
+        if (meta.has("provides")) meta.getAsJsonArray("provides").forEach(e -> provides.add(e.getAsString()));
+        if (meta.has("depends")) needs.addAll(meta.getAsJsonObject("depends").keySet());
+        if (meta.has("jars")) for (JsonElement entry : meta.getAsJsonArray("jars")) {
+            String name = entry.getAsJsonObject().get("file").getAsString();
+            if (!nested.containsKey(name)) throw new IOException("Missing embedded mod " + name);
+            Mod sub = mod(nested.get(name));
+            embedded.add(sub);
+            provides.addAll(sub.provides());
+            needs.addAll(sub.needs());
+        }
+        return new Mod(id, nameLabel, version, provides, needs, embedded);
+    }
+
+    private static boolean isMod(String name) { return name.startsWith("mods/") && name.endsWith(".jar"); }
+    private static boolean isConfig(String name) { return name.startsWith("config/") || name.equals("diorama/config.json"); }
+    private static JsonObject object(Path path) throws IOException {
+        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            return JsonParser.parseReader(reader).getAsJsonObject();
+        }
+    }
+    private static String hash(byte[] data) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+    }
+    private static int compareVersion(String a, String b) {
+        String[] x = a.split("\\."), y = b.split("\\.");
+        for (int i = 0; i < 3; i++) {
+            int diff = Integer.compare(Integer.parseInt(x[i]), Integer.parseInt(y[i]));
+            if (diff != 0) return diff;
+        }
+        return 0;
+    }
+    private static void write(Path path, byte[] bytes) throws IOException {
+        Files.createDirectories(path.getParent());
+        Path pending = Files.createTempFile(path.getParent(), ".tritons-", ".tmp");
+        try {
+            Files.write(pending, bytes);
+            try { Files.move(pending, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+            catch (AtomicMoveNotSupportedException e) { Files.move(pending, path, StandardCopyOption.REPLACE_EXISTING); }
+        } finally { Files.deleteIfExists(pending); }
+    }
+}
