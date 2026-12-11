@@ -59,7 +59,7 @@ key_key.attack:key.mouse.left
 
 ## Creating modpack.json
 
-Start with a source manifest such as `pack-manifest.json`. Set the Minecraft and loader versions to match your target instance. The loader profile JSON passed to the builder must have the same `id`, inherit the specified Minecraft version, and list the matching loader library.
+Copy `pack-manifest.example.json` to `pack-manifest.json` and customize it for your pack. Set the Minecraft and loader versions to match your target instance. The loader profile JSON passed to the builder must have the same `id`, inherit the specified Minecraft version, and list the matching loader library.
 
 ```json
 {
@@ -103,4 +103,4 @@ The builder writes the final `modpack.json` into the ZIP. It adds `formatVersion
 
 ## Optional title-screen label
 
-`PackLabel.java` and `build_label.py` build the Fabric client mod that displays the pack name and version on the Minecraft title screen. `pack-version.json` is the Triton's Fabric source manifest. Use `python build_label.py --help` for the required inputs. The build uses the Minecraft and Fabric API files from a local game directory. Put the generated mod JAR under `mods/` in the required input directory when building the assets ZIP.
+`PackLabel.java` and `build_label.py` build the Fabric client mod that displays the pack name and version on the Minecraft title screen. Pass your own pack manifest to the label builder. Use `python build_label.py --help` for the required inputs. The build uses the Minecraft and Fabric API files from a local game directory. Put the generated mod JAR under `mods/` in the required input directory when building the assets ZIP.
