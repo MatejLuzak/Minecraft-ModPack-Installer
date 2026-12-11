@@ -100,3 +100,7 @@ python build.py assets --manifest pack-manifest.json --loader-profile loader-pro
 ```
 
 The builder writes the final `modpack.json` into the ZIP. It adds `formatVersion` (currently `2`), `loaderMetadata` (the path to the loader profile), `requiredFiles`, `optionalFiles`, `requiredMods`, `optionalMods`, and `bundledDependencies`. File lists contain ZIP-relative paths. The two mod lists are generated from each JAR's Fabric metadata and contain its `id`, `name`, `version`, and `path`. Update the input manifest and rebuild whenever the files or settings change.
+
+## Optional title-screen label
+
+`PackLabel.java` and `build_label.py` build the Fabric client mod that displays the pack name and version on the Minecraft title screen. `pack-version.json` is the Triton's Fabric source manifest. Use `python build_label.py --help` for the required inputs. The build uses the Minecraft and Fabric API files from a local game directory. Put the generated mod JAR under `mods/` in the required input directory when building the assets ZIP.
