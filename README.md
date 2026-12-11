@@ -21,3 +21,82 @@ python build.py installer --javac javac --gson gson-2.14.0.jar --version 2.0.16 
 Run `python build.py assets --help` for the assets builder. Pass a pack manifest, loader profile JSON, required input directory, and optional input directory. The builder writes a single ZIP with loose assets and the generated manifest.
 
 The manifest can list allowed shader dependency versions in `shaderVersions` and per-mod restrictions in `modCompatibility`. An optional `keybind-options.txt` provides Minecraft `key_` entries, and `resource-pack-options.txt` specifies the resource-pack selection and order.
+
+## Structure of modpack_assets.zip
+
+Put these files at the ZIP root. Use forward slashes in paths and include each path only once, including across the required and optional inputs. The installer expects loose mod JARs, configs, resource-pack ZIPs, and shader-pack ZIPs in their respective folders. Avoid wrapping the files in an extra folder or ZIP.
+
+```text
+modpack_assets.zip
+├── modpack.json
+├── loader-profile.json
+├── mods/
+│   └── example-mod.jar
+├── config/
+│   └── example-mod.json
+├── resourcepacks/
+│   └── Example Resources.zip
+├── shaderpacks/
+│   ├── Example Shaders.zip
+│   └── Example Shaders.zip.txt
+├── resource-pack-options.txt
+└── keybind-options.txt
+```
+
+Only the two metadata files are always needed. Add the other entries when your pack uses them. The optional `resource-pack-options.txt` and `keybind-options.txt` are presets that the installer applies to `options.txt` when their corresponding boxes are checked. Do not include an entire `options.txt`. A resource-pack preset uses Minecraft's saved order, from lower to higher priority.
+
+```text
+resourcePacks:["vanilla","file/Example Resources.zip"]
+incompatibleResourcePacks:[]
+```
+
+A keybind preset contains only Minecraft's `key_` entries, one per line.
+
+```text
+key_key.forward:key.keyboard.w
+key_key.attack:key.mouse.left
+```
+
+## Creating modpack.json
+
+Start with a source manifest such as `pack-manifest.json`. Set the Minecraft and loader versions to match your target instance. The loader profile JSON passed to the builder must have the same `id`, inherit the specified Minecraft version, and list the matching loader library.
+
+```json
+{
+  "id": "example-pack",
+  "name": "Example Pack",
+  "version": "1.0.0",
+  "installerTitle": "Example Pack Installer",
+  "minecraftVersion": "26.3",
+  "modLoader": "Fabric Loader",
+  "modLoaderVersion": "0.20.1",
+  "loaderProfile": "fabric-loader-0.20.1-26.3",
+  "shaderRequirements": ["iris", "sodium"],
+  "shaderVersions": {
+    "iris": ["1.11.7"],
+    "sodium": ["0.9.2"]
+  },
+  "shaderFiles": [],
+  "resourceFiles": [],
+  "sharedVisualFiles": []
+}
+```
+
+| Field | How to use it |
+| --- | --- |
+| `id` | Stable lowercase identifier using letters, digits, hyphens, and underscores. Keep it across upgrades so the installer can find its previous records. |
+| `name`, `installerTitle` | The pack's display name and the installer window title. |
+| `version` | Three numeric components. Increase the version when releasing updated assets. |
+| `minecraftVersion`, `modLoader`, `modLoaderVersion`, `loaderProfile` | Target game version, loader name, loader version, and exact loader profile ID. |
+| `shaderRequirements` | Mod IDs that must already be installed to select shaders. Use an empty array when there are no requirements. |
+| `shaderVersions` | Optional map from required mod IDs to allowed versions. An unlisted ID is checked for presence. Version checks ignore build metadata after `+`. |
+| `modCompatibility` | Optional map from a pack mod ID to version restrictions on other mods. For example, `{"voxy":{"iris":["1.11.7"],"sodium":["0.9.2"]}}` restricts the allowed versions when those mods are present alongside Voxy. |
+| `shaderFiles`, `resourceFiles`, `sharedVisualFiles` | Exact paths from the optional input, such as `config/iris.properties`. These associate extra files with shader, resource-pack, or shared visual options. Use empty arrays for unused groups. |
+
+Stage the mandatory files in `required/` and optional files in `optional/`, using the corresponding ZIP-relative paths inside each directory. The builder combines the directories without preserving the staging directory names.
+
+```sh
+python build.py assets --manifest pack-manifest.json --loader-profile loader-profile.json --base required --optional optional --output modpack_assets.zip
+```
+
+The builder writes the final `modpack.json` into the ZIP. It adds `formatVersion` (currently `2`), `loaderMetadata` (the path to the loader profile), `requiredFiles`, `optionalFiles`, `requiredMods`, `optionalMods`, and `bundledDependencies`. File lists contain ZIP-relative paths. The two mod lists are generated from each JAR's Fabric metadata and contain its `id`, `name`, `version`, and `path`. Update the input manifest and rebuild whenever the files or settings change.
