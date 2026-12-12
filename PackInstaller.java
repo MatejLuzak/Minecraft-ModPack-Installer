@@ -31,33 +31,8 @@ public final class PackInstaller {
                     Set<String> shaderFiles, Set<String> resourceFiles, Set<String> sharedVisualFiles,
                     Set<String> shaderRequirements, int formatVersion, String baseArchive, String optionalArchive,
                     String loaderMetadata, List<PackMod> requiredMods, List<PackMod> optionalMods,
-                    List<PackMod> bundledDependencies, List<String> requiredFiles, List<String> optionalFiles,
-                    Map<String, Set<String>> shaderVersions,
-                    Map<String, Map<String, Set<String>>> modCompatibility) {}
+                    List<PackMod> bundledDependencies, List<String> requiredFiles, List<String> optionalFiles) {}
     record OptionalContent(boolean resources, boolean shaders) {}
-    record ShaderCheck(List<String> required, List<String> missing, boolean failed) {
-        Optional<String> warning() {
-            if (failed) return Optional.of("Could not check shader requirements");
-            return missing.isEmpty() ? Optional.empty() : Optional.of("Requires " + String.join(", ", missing));
-        }
-
-        String tooltip() {
-            String description = "Adds shader packs and presets for your existing Iris installation. Shaders can reduce FPS.";
-            if (failed)
-                return "<html>" + description + "<br><font color='#B91C1C'>Could not check requirements</font></html>";
-            if (required.isEmpty()) return description;
-            if (missing.isEmpty())
-                return "<html>" + description + "<br><font color='#167044'>Requirements met: "
-                    + html(String.join(", ", required)) + "</font></html>";
-            StringBuilder result = new StringBuilder("<html>").append(description).append("<font color='#B91C1C'>");
-            for (String name : missing) result.append("<br>Install ").append(html(name));
-            return result.append("</font></html>").toString();
-        }
-
-        private static String html(String value) {
-            return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-        }
-    }
     record PackMod(String id, String name, String version, String path) {}
     record Choices(boolean extras, boolean resources, boolean shaders, boolean replaceConfigs, boolean keybinds) {}
     record Mod(String id, String name, String version, Set<String> provides, Set<String> needs, List<Mod> embedded) {}
@@ -111,7 +86,7 @@ public final class PackInstaller {
             System.out.println("Resource packs: " + optionalContent.resources());
             System.out.println("Shader packs: " + optionalContent.shaders());
             System.out.println("Shader option: " + (optionalContent.shaders()
-                ? checkShaders(location.game()).warning().orElse("Requirements met") : "Unavailable"));
+                ? "Available" : "Unavailable"));
             System.out.println("Uninstall option: " + (hasInstallRecord(location.game()) ? "Available" : "Unavailable"));
             System.out.println("Required loader: " + switch (loaderEvidence(location.game())) {
                 case INSTALLED_FILES -> "Installed in game folder";
@@ -165,11 +140,9 @@ public final class PackInstaller {
             ? "Installs the included packs and applies the modpack's enabled list and load order."
             : "This modpack has no resource packs.");
         JCheckBox shaders = new JCheckBox("Shaders and presets", false);
-        ShaderCheck shaderCheck = checkShaders(location.game());
-        Optional<String> shaderWarning = shaderCheck.warning();
-        shaders.setEnabled(optionalContent.shaders() && shaderWarning.isEmpty());
+        shaders.setEnabled(optionalContent.shaders());
         shaders.setToolTipText(optionalContent.shaders()
-            ? shaderCheck.tooltip()
+            ? "Installs the included shader packs and presets."
             : "This modpack has no shader packs.");
         JCheckBox replaceConfigs = new JCheckBox("Replace existing mod configs with pack defaults", false);
         replaceConfigs.setToolTipText("Overwrites matching mod settings with pack defaults. Leave unchecked to keep yours.");
@@ -199,20 +172,7 @@ public final class PackInstaller {
         }
         settings.add(extras);
         settings.add(resources);
-        JPanel shaderRow = new JPanel();
-        shaderRow.setLayout(new BoxLayout(shaderRow, BoxLayout.X_AXIS));
-        shaderRow.setOpaque(false);
-        shaderRow.setToolTipText(shaders.getToolTipText());
-        shaderRow.add(shaders);
-        if (optionalContent.shaders() && !PACK.shaderRequirements().isEmpty()) {
-            JLabel status = shaderWarning
-                .map(message -> requirementBadge("\u2717 " + message, RED, new Color(0xFEECEC)))
-                .orElseGet(() -> requirementBadge("\u2713 Requirements met", GREEN, new Color(0xE5F6ED)));
-            status.setToolTipText(shaders.getToolTipText());
-            shaderRow.add(Box.createHorizontalStrut(10));
-            shaderRow.add(status);
-        }
-        settings.add(shaderRow);
+        settings.add(shaders);
         settings.add(keybinds);
         settings.add(replaceConfigs);
         JButton preview = button("Preview Mods", "Lists all bundled mods and their versions.", false);
@@ -456,14 +416,6 @@ public final class PackInstaller {
             BorderFactory.createEmptyBorder(12, 14, 12, 14)));
         panel.add(label(title, INK, 15, true));
         return panel;
-    }
-
-    private static JLabel requirementBadge(String text, Color foreground, Color background) {
-        JLabel badge = label(text, foreground, 12, true);
-        badge.setOpaque(true);
-        badge.setBackground(background);
-        badge.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
-        return badge;
     }
 
     private static JButton button(String text, String tooltip, boolean primary) {
@@ -869,55 +821,25 @@ public final class PackInstaller {
             if (desired.put(mod.id(), entry.getKey()) != null) throw new IOException("Duplicate mod in pack: " + mod.id());
         }
         Path modFolder = game.resolve("mods");
-        Set<String> installedIds = new HashSet<>();
-        Map<String, List<String>> installedVersions = new HashMap<>();
         if (Files.isDirectory(modFolder)) try (var stream = Files.list(modFolder)) {
             for (Path jar : stream.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".jar")).sorted().toList()) {
                 Mod mod;
                 try { mod = mod(Files.readAllBytes(jar)); }
                 catch (IOException | RuntimeException e) { continue; }
                 String relative = "mods/" + jar.getFileName();
-                if (PACK.shaderRequirements().contains(mod.id()) && !desired.containsKey(mod.id()))
+                if (PACK.shaderRequirements() != null && PACK.shaderRequirements().contains(mod.id()) && !desired.containsKey(mod.id()))
                     previous.remove(relative);
                 String expected = desired.get(mod.id());
                 if (expected != null && !expected.equals(relative)) {
                     if (files.containsKey(relative)) throw new IOException("Conflicting pack filename: " + relative);
                     replacements.put(relative, jar);
                     report.add("Back up and replace " + jar.getFileName());
-                } else if (expected == null && !ownedUnchanged(previous, relative, jar)) {
-                    installedIds.addAll(mod.provides());
-                    collectVersions(mod, installedVersions);
                 }
             }
         }
-        if (options.shaders()) {
-            var problems = shaderRequirements(installedVersions).warning();
-            if (problems.isPresent()) throw new IOException("Shaders: " + problems.get());
-        }
-        if (PACK.modCompatibility() != null) {
-            for (var entry : new TreeMap<>(PACK.modCompatibility()).entrySet()) {
-                if (!desired.containsKey(entry.getKey()) && !installedIds.contains(entry.getKey())) continue;
-                for (var requirement : new TreeMap<>(entry.getValue()).entrySet()) {
-                    var versions = installedVersions.get(requirement.getKey());
-                    if (versions != null && !versionsMatch(versions, requirement.getValue()))
-                        throw new IOException(modName(entry.getKey()) + " is incompatible with installed "
-                            + modName(requirement.getKey()) + " " + String.join(", ", versions)
-                            + ". Use " + versionLabel(requirement.getKey(), requirement.getValue())
-                            + " or leave " + modName(entry.getKey()) + " out of this installation.");
-                }
-            }
-        }
-        Set<String> provided = new HashSet<>(Set.of("minecraft", "java", "fabricloader"));
-        provided.addAll(installedIds);
-        Set<String> required = new TreeSet<>();
         for (var entry : files.entrySet()) {
             String name = entry.getKey();
             Path destination = safePath(game, name);
-            if (isMod(name)) {
-                Mod mod = mod(entry.getValue());
-                provided.addAll(mod.provides());
-                required.addAll(mod.needs());
-            }
             if (!Files.exists(destination)) report.add("Add " + name);
             else if (!hash(entry.getValue()).equals(hash(Files.readAllBytes(destination)))) {
                 if (isMod(name) && !ownedUnchanged(previous, name, destination)) {
@@ -927,8 +849,6 @@ public final class PackInstaller {
                 else report.add("Keep existing " + name);
             } else if (isMod(name)) report.add("Already installed " + name);
         }
-        required.removeAll(provided);
-        if (!required.isEmpty()) throw new IOException("Missing required mod IDs: " + String.join(", ", required));
         for (String name : previous.keySet()) {
             if (!files.containsKey(name) && removeUnselected(name, options)
                 && ownedUnchanged(previous, name, safePath(game, name)))
@@ -1009,59 +929,6 @@ public final class PackInstaller {
 
     private static boolean hasInstallRecord(Path game) {
         return Files.isRegularFile(game.resolve(STATE), LinkOption.NOFOLLOW_LINKS);
-    }
-
-    private static ShaderCheck checkShaders(Path game) {
-        if (!optionalContent.shaders() || PACK.shaderRequirements().isEmpty())
-            return new ShaderCheck(List.of(), List.of(), false);
-        Map<String, List<String>> versions = new HashMap<>();
-        try {
-            Path folder = game.resolve("mods");
-            if (Files.isDirectory(folder)) try (var jars = Files.list(folder)) {
-                for (Path jar : jars.filter(Files::isRegularFile)
-                        .filter(p -> p.getFileName().toString().endsWith(".jar")).toList()) {
-                    try {
-                        collectVersions(mod(Files.readAllBytes(jar)), versions);
-                    } catch (IOException | RuntimeException ignored) {
-                        // Unreadable and non-Fabric JARs cannot satisfy the requirement.
-                    }
-                }
-            }
-        } catch (IOException | RuntimeException e) {
-            return new ShaderCheck(List.of(), List.of(), true);
-        }
-        return shaderRequirements(versions);
-    }
-
-    private static ShaderCheck shaderRequirements(Map<String, List<String>> installed) {
-        List<String> required = new ArrayList<>();
-        List<String> missing = new ArrayList<>();
-        for (String id : new TreeSet<>(PACK.shaderRequirements())) {
-            Set<String> versions = PACK.shaderVersions() == null ? Set.of()
-                : PACK.shaderVersions().getOrDefault(id, Set.of());
-            String label = versionLabel(id, versions);
-            required.add(label);
-            var found = installed.get(id);
-            if (found == null || !versionsMatch(found, versions)) missing.add(label);
-        }
-        return new ShaderCheck(required, missing, false);
-    }
-
-    private static void collectVersions(Mod mod, Map<String, List<String>> versions) {
-        versions.computeIfAbsent(mod.id(), ignored -> new ArrayList<>()).add(mod.version());
-        for (Mod nested : mod.embedded()) collectVersions(nested, versions);
-    }
-
-    private static boolean versionsMatch(List<String> found, Set<String> allowed) {
-        return found.size() == 1 && (allowed.isEmpty() || allowed.contains(found.get(0).split("\\+", 2)[0]));
-    }
-
-    private static String versionLabel(String id, Set<String> versions) {
-        return modName(id) + (versions.isEmpty() ? "" : " " + String.join(" or ", new TreeSet<>(versions)));
-    }
-
-    private static String modName(String id) {
-        return id.isEmpty() ? id : id.substring(0, 1).toUpperCase(Locale.ROOT) + id.substring(1);
     }
 
     private static void readPack(String filename, List<PackMod> mods, Choices options,

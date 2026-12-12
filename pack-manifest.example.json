@@ -7,11 +7,6 @@
   "modLoader": "Fabric Loader",
   "modLoaderVersion": "0.20.1",
   "loaderProfile": "fabric-loader-0.20.1-26.3",
-  "shaderRequirements": ["iris", "sodium"],
-  "shaderVersions": {
-    "iris": ["1.11.7"],
-    "sodium": ["0.9.2"]
-  },
   "shaderFiles": [],
   "resourceFiles": [],
   "sharedVisualFiles": []

@@ -15,12 +15,12 @@ The installer supports loader detection for Fabric, Quilt, Forge, and NeoForge. 
 Use Python 3.11 or newer, a JDK 17 or newer, and Gson 2.14.0. The output JAR includes Gson.
 
 ```sh
-python build.py installer --javac javac --gson gson-2.14.0.jar --version 2.0.16 --output Minecraft-ModPack-Installer.jar
+python build.py installer --javac javac --gson gson-2.14.0.jar --version 2.0.17 --output Minecraft-ModPack-Installer.jar
 ```
 
 Run `python build.py assets --help` for the assets builder. Pass a pack manifest, loader profile JSON, required input directory, and optional input directory. The builder writes a single ZIP with loose assets and the generated manifest.
 
-The manifest can list allowed shader dependency versions in `shaderVersions` and per-mod restrictions in `modCompatibility`. An optional `keybind-options.txt` provides Minecraft `key_` entries, and `resource-pack-options.txt` specifies the resource-pack selection and order.
+The installer checks the required loader and game version. Shader selection is available whenever the pack includes shaders. An optional `keybind-options.txt` provides Minecraft `key_` entries, and `resource-pack-options.txt` specifies the resource-pack selection and order.
 
 ## Structure of modpack_assets.zip
 
@@ -71,11 +71,6 @@ Copy `pack-manifest.example.json` to `pack-manifest.json` and customize it for y
   "modLoader": "Fabric Loader",
   "modLoaderVersion": "0.20.1",
   "loaderProfile": "fabric-loader-0.20.1-26.3",
-  "shaderRequirements": ["iris", "sodium"],
-  "shaderVersions": {
-    "iris": ["1.11.7"],
-    "sodium": ["0.9.2"]
-  },
   "shaderFiles": [],
   "resourceFiles": [],
   "sharedVisualFiles": []
@@ -88,9 +83,6 @@ Copy `pack-manifest.example.json` to `pack-manifest.json` and customize it for y
 | `name`, `installerTitle` | The pack's display name and the installer window title. |
 | `version` | Three numeric components. Increase the version when releasing updated assets. |
 | `minecraftVersion`, `modLoader`, `modLoaderVersion`, `loaderProfile` | Target game version, loader name, loader version, and exact loader profile ID. |
-| `shaderRequirements` | Mod IDs that must already be installed to select shaders. Use an empty array when there are no requirements. |
-| `shaderVersions` | Optional map from required mod IDs to allowed versions. An unlisted ID is checked for presence. Version checks ignore build metadata after `+`. |
-| `modCompatibility` | Optional map from a pack mod ID to version restrictions on other mods. For example, `{"voxy":{"iris":["1.11.7"],"sodium":["0.9.2"]}}` restricts the allowed versions when those mods are present alongside Voxy. |
 | `shaderFiles`, `resourceFiles`, `sharedVisualFiles` | Exact paths from the optional input, such as `config/iris.properties`. These associate extra files with shader, resource-pack, or shared visual options. Use empty arrays for unused groups. |
 
 Stage the mandatory files in `required/` and optional files in `optional/`, using the corresponding ZIP-relative paths inside each directory. The builder combines the directories without preserving the staging directory names.
