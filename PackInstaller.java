@@ -180,7 +180,7 @@ public final class PackInstaller {
         settings.add(shaders);
         settings.add(keybinds);
         Set<String> skippedConfigs = new HashSet<>();
-        JButton chooseConfigs = button("Choose configs...", "Select individual config files to install or update.", false);
+        JButton chooseConfigs = configButton();
         chooseConfigs.addActionListener(event -> {
             Choices current = new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
                 replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs);
@@ -506,6 +506,42 @@ public final class PackInstaller {
             }
         }
         return paths;
+    }
+
+    private static JButton configButton() {
+        JButton button = new JButton("Choose configs\u2026") {
+            @Override protected void paintComponent(Graphics graphics) {
+                Graphics2D g = (Graphics2D) graphics.create();
+                try {
+                    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    boolean active = getModel().isRollover() || isFocusOwner();
+                    g.setColor(getModel().isPressed() ? new Color(0xBCE3E5)
+                        : active ? new Color(0xD5F0F1) : new Color(0xEAF7F7));
+                    g.fillRoundRect(0, 0, getWidth(), getHeight(), 14, 14);
+                    g.setColor(active ? AQUA : new Color(0x92CACE));
+                    g.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                    g.translate(12, getHeight() / 2);
+                    g.setColor(AQUA);
+                    g.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    for (int y = -5; y <= 5; y += 5) {
+                        g.drawLine(0, y, 14, y);
+                        g.fillOval(y == 0 ? 8 : 2, y - 2, 5, 5);
+                    }
+                } finally {
+                    g.dispose();
+                }
+                super.paintComponent(graphics);
+            }
+        };
+        button.setContentAreaFilled(false);
+        button.setFocusPainted(false);
+        button.setRolloverEnabled(true);
+        button.setForeground(AQUA);
+        button.setFont(button.getFont().deriveFont(Font.BOLD, 13f));
+        button.setBorder(BorderFactory.createEmptyBorder(8, 34, 8, 13));
+        button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        button.setToolTipText("Select individual config files to install or update.");
+        return button;
     }
 
     private static void chooseConfigs(Component parent, Path game, Choices choices,
