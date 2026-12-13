@@ -34,7 +34,12 @@ public final class PackInstaller {
                     List<PackMod> bundledDependencies, List<String> requiredFiles, List<String> optionalFiles) {}
     record OptionalContent(boolean resources, boolean shaders) {}
     record PackMod(String id, String name, String version, String path) {}
-    record Choices(boolean extras, boolean resources, boolean shaders, boolean replaceConfigs, boolean keybinds) {}
+    record Choices(boolean extras, boolean resources, boolean shaders, boolean replaceConfigs, boolean keybinds,
+                   Set<String> skippedConfigs) {
+        Choices {
+            skippedConfigs = Set.copyOf(skippedConfigs);
+        }
+    }
     record Mod(String id, String name, String version, Set<String> provides, Set<String> needs, List<Mod> embedded) {}
     record Plan(Path game, String version, Choices choices, Map<String, byte[]> files,
                 Map<String, String> previous, Map<String, Path> replacements, List<String> report) {}
@@ -105,7 +110,7 @@ public final class PackInstaller {
         if ((args.length == 7 || args.length == 8) && args[0].equals("--test-install")) {
             Plan plan = plan(Path.of(args[1]), new Choices(
                 Boolean.parseBoolean(args[3]), Boolean.parseBoolean(args[4]), Boolean.parseBoolean(args[5]),
-                Boolean.parseBoolean(args[6]), args.length == 8 && Boolean.parseBoolean(args[7])));
+                Boolean.parseBoolean(args[6]), args.length == 8 && Boolean.parseBoolean(args[7]), Set.of()));
             plan.report().forEach(System.out::println);
             install(plan);
             return;
@@ -144,7 +149,7 @@ public final class PackInstaller {
         shaders.setToolTipText(optionalContent.shaders()
             ? "Installs the included shader packs and presets."
             : "This modpack has no shader packs.");
-        JCheckBox replaceConfigs = new JCheckBox("Replace existing mod configs with pack defaults", false);
+        JCheckBox replaceConfigs = new JCheckBox("Replace existing selected configs", false);
         replaceConfigs.setToolTipText("Overwrites matching mod settings with pack defaults. Leave unchecked to keep yours.");
         boolean hasKeybinds = PACK.optionalFiles() != null && PACK.optionalFiles().contains("keybind-options.txt");
         JCheckBox keybinds = new JCheckBox("Apply modpack keybinds", hasKeybinds);
@@ -174,7 +179,22 @@ public final class PackInstaller {
         settings.add(resources);
         settings.add(shaders);
         settings.add(keybinds);
-        settings.add(replaceConfigs);
+        Set<String> skippedConfigs = new HashSet<>();
+        JButton chooseConfigs = button("Choose configs...", "Select individual config files to install or update.", false);
+        chooseConfigs.addActionListener(event -> {
+            Choices current = new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
+                replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs);
+            try {
+                chooseConfigs(chooseConfigs, location.game(), current, skippedConfigs);
+            } catch (IOException error) {
+                JOptionPane.showMessageDialog(chooseConfigs, error.getMessage(), "Cannot list configs", JOptionPane.ERROR_MESSAGE);
+            }
+        });
+        JPanel configRow = new JPanel(new BorderLayout(8, 0));
+        configRow.setOpaque(false);
+        configRow.add(replaceConfigs, BorderLayout.CENTER);
+        configRow.add(chooseConfigs, BorderLayout.EAST);
+        settings.add(configRow);
         JButton preview = button("Preview Mods", "Lists all bundled mods and their versions.", false);
         preview.addActionListener(event -> showModPreview());
         JPanel content = new JPanel(new BorderLayout());
@@ -209,7 +229,7 @@ public final class PackInstaller {
             }
             Plan plan = plan(gameFolder,
                 new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
-                    replaceConfigs.isSelected(), keybinds.isSelected()));
+                    replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs));
             if (!confirm(plan.report(), "Review " + plan.version())) return;
             install(plan);
             JOptionPane.showMessageDialog(null, "Pack " + plan.version()
@@ -465,6 +485,70 @@ public final class PackInstaller {
         dialog.setLocationRelativeTo(null);
         dialog.setVisible(true);
         return action[0];
+    }
+
+    private static Set<String> configPaths(Choices choices) throws IOException {
+        Set<String> paths = new TreeSet<>();
+        if (PACK.formatVersion() == 2) {
+            for (String name : PACK.requiredFiles()) if (isConfig(name)) paths.add(name);
+            for (String name : PACK.optionalFiles())
+                if (isConfig(name) && selected(name, choices)) paths.add(name);
+        } else {
+            for (String archive : Arrays.asList(PACK.baseArchive(), PACK.optionalArchive())) {
+                if (archive == null) continue;
+                try (ZipInputStream zip = new ZipInputStream(asset(archive))) {
+                    for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                        String name = entry.getName();
+                        if (!entry.isDirectory() && isConfig(name)
+                                && (archive.equals(PACK.baseArchive()) || selected(name, choices))) paths.add(name);
+                    }
+                }
+            }
+        }
+        return paths;
+    }
+
+    private static void chooseConfigs(Component parent, Path game, Choices choices,
+                                      Set<String> skipped) throws IOException {
+        Map<String, JCheckBox> boxes = new LinkedHashMap<>();
+        JPanel rows = new JPanel(new GridLayout(0, 1, 0, 2));
+        rows.setBackground(Color.WHITE);
+        for (String path : configPaths(choices)) {
+            boolean exists = Files.exists(safePath(game, path));
+            String action = exists ? (choices.replaceConfigs() ? "Replace" : "Keep existing") : "Install";
+            JCheckBox box = new JCheckBox(path + "   (" + action + ")", !skipped.contains(path));
+            box.setOpaque(false);
+            box.setForeground(INK);
+            box.setToolTipText("Uncheck to leave this file untouched.");
+            boxes.put(path, box);
+            rows.add(box);
+        }
+        if (boxes.isEmpty()) {
+            JOptionPane.showMessageDialog(parent, "No configs are available for the selected options.");
+            return;
+        }
+        JPanel panel = new JPanel(new BorderLayout(0, 8));
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
+        JButton all = button("Select all", "Include every listed config.", false);
+        JButton none = button("Clear all", "Skip every listed config.", false);
+        all.addActionListener(event -> boxes.values().forEach(box -> box.setSelected(true)));
+        none.addActionListener(event -> boxes.values().forEach(box -> box.setSelected(false)));
+        toolbar.add(all);
+        toolbar.add(none);
+        panel.add(toolbar, BorderLayout.NORTH);
+        JScrollPane scroll = new JScrollPane(rows);
+        scroll.setPreferredSize(new Dimension(520, 340));
+        scroll.getVerticalScrollBar().setUnitIncrement(24);
+        panel.add(scroll, BorderLayout.CENTER);
+        panel.add(new JLabel(choices.replaceConfigs()
+            ? "Checked files replace existing settings. Unchecked files stay untouched."
+            : "Only missing checked files will be installed. Existing settings stay untouched."), BorderLayout.SOUTH);
+        if (JOptionPane.showConfirmDialog(parent, panel, "Choose mod configs",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
+        boxes.forEach((path, box) -> {
+            if (box.isSelected()) skipped.remove(path);
+            else skipped.add(path);
+        });
     }
 
     private static void showModPreview() {
@@ -795,6 +879,7 @@ public final class PackInstaller {
             readPack(PACK.baseArchive(), PACK.requiredMods(), null, files);
             readPack(PACK.optionalArchive(), PACK.optionalMods(), options, files);
         }
+        files.keySet().removeAll(options.skippedConfigs());
         byte[] settings = files.remove("resource-pack-options.txt");
         byte[] bindings = files.remove("keybind-options.txt");
         if (settings != null || bindings != null) {
@@ -1148,6 +1233,7 @@ public final class PackInstaller {
     }
 
     private static boolean removeUnselected(String name, Choices options) {
+        if (options.skippedConfigs().contains(name)) return false;
         return !isConfig(name) || options.replaceConfigs()
             || (PACK.formatVersion() >= 2 && !PACK.requiredFiles().contains(name) && !PACK.optionalFiles().contains(name));
     }
