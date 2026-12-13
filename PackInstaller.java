@@ -137,22 +137,22 @@ public final class PackInstaller {
 
     private static void show(InstallationLocation location) {
         LoaderEvidence evidence = loaderEvidence(location.game());
-        JCheckBox extras = new JCheckBox("Extra client mods", true);
+        JCheckBox extras = checkBox("Extra client mods", true);
         extras.setToolTipText("Adds optional client features such as chat heads, animations, and HUD overlays.");
-        JCheckBox resources = new JCheckBox("Resource packs and GUI themes", optionalContent.resources());
+        JCheckBox resources = checkBox("Resource packs and GUI themes", optionalContent.resources());
         resources.setEnabled(optionalContent.resources());
         resources.setToolTipText(optionalContent.resources()
             ? "Installs the included packs and applies the modpack's enabled list and load order."
             : "This modpack has no resource packs.");
-        JCheckBox shaders = new JCheckBox("Shaders and presets", false);
+        JCheckBox shaders = checkBox("Shaders and presets", false);
         shaders.setEnabled(optionalContent.shaders());
         shaders.setToolTipText(optionalContent.shaders()
             ? "Installs the included shader packs and presets."
             : "This modpack has no shader packs.");
-        JCheckBox replaceConfigs = new JCheckBox("Replace existing selected configs", false);
+        JCheckBox replaceConfigs = checkBox("Replace existing selected configs", false);
         replaceConfigs.setToolTipText("Overwrites matching mod settings with pack defaults. Leave unchecked to keep yours.");
         boolean hasKeybinds = PACK.optionalFiles() != null && PACK.optionalFiles().contains("keybind-options.txt");
-        JCheckBox keybinds = new JCheckBox("Apply modpack keybinds", hasKeybinds);
+        JCheckBox keybinds = checkBox("Apply modpack keybinds", hasKeybinds);
         keybinds.setEnabled(hasKeybinds);
         keybinds.setToolTipText(hasKeybinds
             ? "Applies the pack's keyboard and mouse bindings. Keeps unrelated Minecraft settings."
@@ -200,7 +200,7 @@ public final class PackInstaller {
         replaceConfigs.addItemListener(event -> chooseConfigs.setVisible(replaceConfigs.isSelected()));
         settings.add(configRow);
         JButton preview = button("Preview Mods", "Lists all bundled mods and their versions.", false);
-        preview.addActionListener(event -> showModPreview());
+        preview.addActionListener(event -> showModPreview(preview));
         JPanel content = new JPanel(new BorderLayout());
         content.setBackground(SURFACE);
         content.add(buildHeader(preview, evidence), BorderLayout.NORTH);
@@ -220,7 +220,7 @@ public final class PackInstaller {
             Path gameFolder = location.game();
             Path launcherFolder = location.launcher();
             if (action == 1) {
-                JCheckBox removeEdits = new JCheckBox("Also remove edited pack configs", false);
+                JCheckBox removeEdits = checkBox("Also remove edited pack configs", false);
                 removeEdits.setToolTipText("Removes configs installed by the pack even if you changed them.");
                 if (JOptionPane.showConfirmDialog(null, removeEdits, "Uninstall options",
                         JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
@@ -510,7 +510,7 @@ public final class PackInstaller {
                     boolean pressed = getModel().isPressed() && getModel().isArmed();
                     Color fill;
                     if (!isEnabled()) fill = SURFACE;
-                    else if (primary) fill = pressed ? NAVY : active ? new Color(0x095861) : AQUA;
+                    else if (primary || isSelected()) fill = pressed ? NAVY : active ? new Color(0x095861) : AQUA;
                     else fill = pressed ? new Color(0xBCE3E5) : active ? new Color(0xD5F0F1) : new Color(0xEAF7F7);
                     g.setColor(fill);
                     g.fillRoundRect(0, 0, getWidth(), getHeight(), 14, 14);
@@ -542,6 +542,92 @@ public final class PackInstaller {
         return button;
     }
 
+    private static JCheckBox checkBox(String text, boolean selected) {
+        JCheckBox box = new JCheckBox(text, selected);
+        box.setOpaque(false);
+        box.setForeground(INK);
+        box.setFont(box.getFont().deriveFont(Font.PLAIN, 13f));
+        box.setIconTextGap(8);
+        box.setRolloverEnabled(true);
+        Icon mark = new Icon() {
+            public int getIconWidth() { return 20; }
+            public int getIconHeight() { return 20; }
+
+            public void paintIcon(Component component, Graphics graphics, int x, int y) {
+                Graphics2D g = (Graphics2D) graphics.create();
+                try {
+                    g.translate(x, y);
+                    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    boolean active = box.getModel().isRollover() || box.isFocusOwner();
+                    Color accent = box.isEnabled() ? (active ? NAVY : AQUA) : new Color(0x9EADB7);
+                    g.setColor(box.isSelected() ? accent : active ? new Color(0xD5F0F1) : Color.WHITE);
+                    g.fillRoundRect(1, 1, 18, 18, 7, 7);
+                    g.setStroke(new BasicStroke(1.5f));
+                    g.setColor(box.isEnabled() ? accent : BORDER);
+                    g.drawRoundRect(1, 1, 17, 17, 7, 7);
+                    if (box.isSelected()) {
+                        g.setColor(Color.WHITE);
+                        g.setStroke(new BasicStroke(2.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        g.drawPolyline(new int[]{5, 9, 15}, new int[]{10, 14, 6}, 3);
+                    }
+                } finally {
+                    g.dispose();
+                }
+            }
+        };
+        box.setIcon(mark);
+        box.setSelectedIcon(mark);
+        box.setDisabledIcon(mark);
+        box.setDisabledSelectedIcon(mark);
+        return box;
+    }
+
+    private static boolean listDialog(Component parent, String title, JPanel toolbar,
+                                      JComponent rows, JLabel hint, boolean editable) {
+        JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(parent), title, Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        dialog.setResizable(false);
+        JPanel panel = new JPanel(new BorderLayout(0, 10));
+        panel.setBackground(SURFACE);
+        panel.setBorder(BorderFactory.createEmptyBorder(12, 16, 14, 16));
+        toolbar.setOpaque(false);
+        panel.add(toolbar, BorderLayout.NORTH);
+        JScrollPane scroll = new JScrollPane(rows);
+        scroll.setBorder(BorderFactory.createLineBorder(BORDER));
+        scroll.getViewport().setBackground(Color.WHITE);
+        scroll.setPreferredSize(new Dimension(560, 340));
+        scroll.getVerticalScrollBar().setUnitIncrement(28);
+        panel.add(scroll, BorderLayout.CENTER);
+        JPanel footer = new JPanel(new BorderLayout(0, 8));
+        footer.setOpaque(false);
+        footer.add(hint, BorderLayout.NORTH);
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.TRAILING, 6, 0));
+        actions.setOpaque(false);
+        boolean[] accepted = {false};
+        if (editable) {
+            JButton cancel = button("Cancel", "Discard selection changes.", false);
+            cancel.addActionListener(event -> dialog.dispose());
+            actions.add(cancel);
+        }
+        JButton done = button(editable ? "Apply selection" : "Close",
+            editable ? "Use these choices for this installation." : "Return to the installer.", true);
+        done.addActionListener(event -> {
+            accepted[0] = true;
+            dialog.dispose();
+        });
+        actions.add(done);
+        footer.add(actions, BorderLayout.SOUTH);
+        panel.add(footer, BorderLayout.SOUTH);
+        dialog.setContentPane(panel);
+        dialog.getRootPane().setDefaultButton(done);
+        dialog.getRootPane().registerKeyboardAction(event -> dialog.dispose(),
+            KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW);
+        dialog.pack();
+        dialog.setLocationRelativeTo(parent);
+        dialog.setVisible(true);
+        return accepted[0];
+    }
+
     private static void chooseConfigs(Component parent, Path game, Choices choices,
                                       Set<String> skipped) throws IOException {
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
@@ -550,7 +636,7 @@ public final class PackInstaller {
         for (String path : configPaths(choices)) {
             boolean exists = Files.exists(safePath(game, path));
             String action = exists ? (choices.replaceConfigs() ? "Replace" : "Keep existing") : "Install";
-            JCheckBox box = new JCheckBox(path + "   (" + action + ")", !skipped.contains(path));
+            JCheckBox box = checkBox(path + "   (" + action + ")", !skipped.contains(path));
             box.setOpaque(false);
             box.setForeground(INK);
             box.setToolTipText("Uncheck to leave this file untouched.");
@@ -561,7 +647,6 @@ public final class PackInstaller {
             JOptionPane.showMessageDialog(parent, "No configs are available for the selected options.");
             return;
         }
-        JPanel panel = new JPanel(new BorderLayout(0, 8));
         JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
         JButton all = button("Select all", "Include every listed config.", false);
         JButton none = button("Clear all", "Skip every listed config.", false);
@@ -569,41 +654,45 @@ public final class PackInstaller {
         none.addActionListener(event -> boxes.values().forEach(box -> box.setSelected(false)));
         toolbar.add(all);
         toolbar.add(none);
-        panel.add(toolbar, BorderLayout.NORTH);
-        JScrollPane scroll = new JScrollPane(rows);
-        scroll.setPreferredSize(new Dimension(520, 340));
-        scroll.getVerticalScrollBar().setUnitIncrement(24);
-        panel.add(scroll, BorderLayout.CENTER);
-        panel.add(new JLabel(choices.replaceConfigs()
-            ? "Checked files replace existing settings. Unchecked files stay untouched."
-            : "Only missing checked files will be installed. Existing settings stay untouched."), BorderLayout.SOUTH);
-        if (JOptionPane.showConfirmDialog(parent, panel, "Choose mod configs",
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
+        JLabel hint = label("Checked files use pack defaults. Unchecked files stay untouched.", MUTED, 12, false);
+        if (!listDialog(parent, "Choose mod configs", toolbar, rows, hint, true)) return;
         boxes.forEach((path, box) -> {
             if (box.isSelected()) skipped.remove(path);
             else skipped.add(path);
         });
     }
 
-    private static void showModPreview() {
-        try {
-            JTabbedPane tabs = new JTabbedPane();
-            previewMods().forEach((group, entries) -> {
-                JList<String> mods = new JList<>(entries.toArray(String[]::new));
-                mods.setVisibleRowCount(16);
-                JScrollPane scroll = new JScrollPane(mods);
-                scroll.setPreferredSize(new Dimension(560, 300));
-                tabs.addTab(group + " (" + entries.size() + ")", scroll);
-                tabs.setToolTipTextAt(tabs.getTabCount() - 1, switch (group) {
-                    case "Required" -> "Mods needed to join the server.";
-                    case "Optional" -> "Mods installed according to your selected options.";
-                    default -> "Dependencies included inside other mod JARs.";
-                });
+    private static void showModPreview(Component parent) {
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
+        JList<String> mods = new JList<>();
+        mods.setFixedCellHeight(28);
+        mods.setFont(mods.getFont().deriveFont(Font.PLAIN, 13f));
+        mods.setForeground(INK);
+        mods.setBackground(Color.WHITE);
+        mods.setSelectionBackground(new Color(0xD5F0F1));
+        mods.setSelectionForeground(NAVY);
+        mods.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+        JLabel hint = label(" ", MUTED, 12, false);
+        List<JButton> groups = new ArrayList<>();
+        previewMods().forEach((group, entries) -> {
+            String description = switch (group) {
+                case "Required" -> "Mods included with every installation.";
+                case "Optional" -> "Mods installed according to your selected options.";
+                default -> "Dependencies included inside other mod JARs.";
+            };
+            JButton tab = button(group + " (" + entries.size() + ")", description, false);
+            groups.add(tab);
+            toolbar.add(tab);
+            tab.addActionListener(event -> {
+                groups.forEach(groupButton -> groupButton.setSelected(groupButton == tab));
+                mods.setListData(entries.toArray(String[]::new));
+                if (!entries.isEmpty()) mods.ensureIndexIsVisible(0);
+                hint.setText(description);
             });
-            JOptionPane.showMessageDialog(null, tabs, "Bundled mods", JOptionPane.PLAIN_MESSAGE);
-        } catch (RuntimeException e) {
-            JOptionPane.showMessageDialog(null, e.getMessage(), "Could not read bundled mods", JOptionPane.ERROR_MESSAGE);
-        }
+            tab.addItemListener(event -> tab.setForeground(tab.isSelected() ? Color.WHITE : AQUA));
+            if (groups.size() == 1) tab.doClick(0);
+        });
+        listDialog(parent, "Preview mods", toolbar, mods, hint, false);
     }
 
     private static Map<String, List<String>> previewMods() {
