@@ -475,12 +475,23 @@ public final class PackInstaller {
         return action[0];
     }
 
-    private static Set<String> configPaths(Choices choices) throws IOException {
-        Set<String> paths = new TreeSet<>();
+    // A null filter includes every pack default, even for skipped optional content.
+    private static Map<String, String> configHashes(Choices filter) throws IOException {
+        Map<String, String> hashes = new TreeMap<>();
         if (PACK.formatVersion() == 2) {
-            for (String name : PACK.requiredFiles()) if (isConfig(name)) paths.add(name);
+            Set<String> paths = new TreeSet<>(PACK.requiredFiles());
             for (String name : PACK.optionalFiles())
-                if (isConfig(name) && selected(name, choices)) paths.add(name);
+                if (filter == null || selected(name, filter)) paths.add(name);
+            try (ZipFile zip = new ZipFile(assets.toFile())) {
+                for (String name : paths) {
+                    if (!isConfig(name)) continue;
+                    ZipEntry entry = zip.getEntry(name);
+                    if (entry == null || entry.isDirectory()) throw new IOException("Missing config: " + name);
+                    try (InputStream input = zip.getInputStream(entry)) {
+                        hashes.put(name, hash(input.readAllBytes()));
+                    }
+                }
+            }
         } else {
             for (String archive : Arrays.asList(PACK.baseArchive(), PACK.optionalArchive())) {
                 if (archive == null) continue;
@@ -488,12 +499,26 @@ public final class PackInstaller {
                     for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
                         String name = entry.getName();
                         if (!entry.isDirectory() && isConfig(name)
-                                && (archive.equals(PACK.baseArchive()) || selected(name, choices))) paths.add(name);
+                                && (filter == null || archive.equals(PACK.baseArchive()) || selected(name, filter)))
+                            hashes.put(name, hash(zip.readAllBytes()));
                     }
                 }
             }
         }
-        return paths;
+        return hashes;
+    }
+
+    private static JLabel configBadge(JsonObject history, String path, String currentHash) {
+        if (history == null) return null;
+        JsonElement previous = history.get(path);
+        if (previous != null && (!previous.isJsonPrimitive() || currentHash.equals(previous.getAsString()))) return null;
+        boolean added = previous == null;
+        JLabel badge = label(added ? "NEW" : "UPDATED", added ? YELLOW : GREEN, 11, true);
+        badge.setOpaque(true);
+        badge.setBackground(added ? new Color(0xFFEB91) : new Color(0xD6F5E4));
+        badge.setBorder(BorderFactory.createEmptyBorder(3, 8, 3, 8));
+        badge.setToolTipText(added ? "Added since your last installation." : "The pack default changed since your last installation.");
+        return badge;
     }
 
     private static JButton button(String text, String tooltip, boolean primary) {
@@ -633,7 +658,11 @@ public final class PackInstaller {
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
         JPanel rows = new JPanel(new GridLayout(0, 1, 0, 2));
         rows.setBackground(Color.WHITE);
-        for (String path : configPaths(choices)) {
+        JsonObject state = hasInstallRecord(game) ? object(game.resolve(STATE)) : new JsonObject();
+        JsonObject history = state.has("knownConfigs") && state.get("knownConfigs").isJsonObject()
+            ? state.getAsJsonObject("knownConfigs") : null;
+        for (var entry : configHashes(choices).entrySet()) {
+            String path = entry.getKey();
             boolean exists = Files.exists(safePath(game, path));
             String action = exists ? (choices.replaceConfigs() ? "Replace" : "Keep existing") : "Install";
             JCheckBox box = checkBox(path + "   (" + action + ")", !skipped.contains(path));
@@ -641,7 +670,15 @@ public final class PackInstaller {
             box.setForeground(INK);
             box.setToolTipText("Uncheck to leave this file untouched.");
             boxes.put(path, box);
-            rows.add(box);
+            JPanel row = new JPanel(new BorderLayout(8, 0));
+            row.setOpaque(false);
+            row.add(box, BorderLayout.CENTER);
+            JLabel badge = configBadge(history, path, entry.getValue());
+            if (badge != null) {
+                row.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 6));
+                row.add(badge, BorderLayout.EAST);
+            }
+            rows.add(row);
         }
         if (boxes.isEmpty()) {
             JOptionPane.showMessageDialog(parent, "No configs are available for the selected options.");
@@ -1216,6 +1253,7 @@ public final class PackInstaller {
         if (loaderEvidence(plan.game()) == LoaderEvidence.MISSING) throw new IOException(loaderInstallMessage());
         Path game = plan.game();
         JsonObject before = Files.isRegularFile(game.resolve(STATE)) ? object(game.resolve(STATE)) : new JsonObject();
+        Map<String, String> knownConfigs = configHashes(null);
         JsonObject backups = before.has("backups") ? before.getAsJsonObject("backups") : new JsonObject();
         Path backup = game.resolve("tritons-pack-backup").resolve(Long.toString(System.currentTimeMillis()));
         for (var replacement : plan.replacements().entrySet()) {
@@ -1250,6 +1288,7 @@ public final class PackInstaller {
         JsonObject state = new JsonObject();
         state.addProperty("version", plan.version());
         state.add("files", JSON.toJsonTree(updated));
+        state.add("knownConfigs", JSON.toJsonTree(knownConfigs));
         state.add("backups", backups);
         if (plan.choices().resources() && plan.files().containsKey("options.txt")) {
             JsonObject optionLines = new JsonObject();
@@ -1261,8 +1300,8 @@ public final class PackInstaller {
             JsonElement oldOptions = object(game.resolve(STATE)).get("optionLines");
             if (oldOptions != null) state.add("optionLines", oldOptions);
         }
-        write(game.resolve(STATE), JSON.toJson(state).getBytes(StandardCharsets.UTF_8));
         write(safePath(game, VERSION_FILE), (plan.version() + "\n").getBytes(StandardCharsets.UTF_8));
+        write(game.resolve(STATE), JSON.toJson(state).getBytes(StandardCharsets.UTF_8));
     }
 
     private static Removal planRemoval(Path game, Path launcher, boolean removeEdits) throws Exception {
@@ -1419,8 +1458,12 @@ public final class PackInstaller {
             return JsonParser.parseReader(reader).getAsJsonObject();
         }
     }
-    private static String hash(byte[] data) throws Exception {
-        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+    private static String hash(byte[] data) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
     private static int compareVersion(String a, String b) {
         String[] x = a.split("\\."), y = b.split("\\.");
