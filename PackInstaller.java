@@ -180,7 +180,7 @@ public final class PackInstaller {
         settings.add(shaders);
         settings.add(keybinds);
         Set<String> skippedConfigs = new HashSet<>();
-        JButton chooseConfigs = configButton();
+        JButton chooseConfigs = button("Choose configs\u2026", "Select individual config files to install or update.", false, true);
         chooseConfigs.addActionListener(event -> {
             Choices current = new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
                 replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs);
@@ -194,6 +194,10 @@ public final class PackInstaller {
         configRow.setOpaque(false);
         configRow.add(replaceConfigs, BorderLayout.CENTER);
         configRow.add(chooseConfigs, BorderLayout.EAST);
+        // Reserve space before hiding the picker in the fixed-size window.
+        configRow.setPreferredSize(configRow.getPreferredSize());
+        chooseConfigs.setVisible(replaceConfigs.isSelected());
+        replaceConfigs.addItemListener(event -> chooseConfigs.setVisible(replaceConfigs.isSelected()));
         settings.add(configRow);
         JButton preview = button("Preview Mods", "Lists all bundled mods and their versions.", false);
         preview.addActionListener(event -> showModPreview());
@@ -229,7 +233,8 @@ public final class PackInstaller {
             }
             Plan plan = plan(gameFolder,
                 new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
-                    replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs));
+                    replaceConfigs.isSelected(), keybinds.isSelected(),
+                    replaceConfigs.isSelected() ? skippedConfigs : Set.of()));
             if (!confirm(plan.report(), "Review " + plan.version())) return;
             install(plan);
             JOptionPane.showMessageDialog(null, "Pack " + plan.version()
@@ -314,10 +319,6 @@ public final class PackInstaller {
 
         JPanel previewArea = new JPanel(new GridBagLayout());
         previewArea.setOpaque(false);
-        preview.setContentAreaFilled(false);
-        preview.setForeground(new Color(0xE2FCFB));
-        preview.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(0x6EABAD), 1, true),
-            BorderFactory.createEmptyBorder(7, 11, 7, 11)));
         previewArea.add(preview);
         header.add(previewArea, BorderLayout.EAST);
         return header;
@@ -438,19 +439,6 @@ public final class PackInstaller {
         return panel;
     }
 
-    private static JButton button(String text, String tooltip, boolean primary) {
-        JButton button = new JButton(text);
-        button.setToolTipText(tooltip);
-        button.setFont(button.getFont().deriveFont(Font.BOLD, 13f));
-        if (primary) {
-            button.setBackground(AQUA);
-            button.setForeground(Color.WHITE);
-            button.setOpaque(true);
-        }
-        button.setMargin(new Insets(7, 12, 7, 12));
-        return button;
-    }
-
     private static int installerAction(JPanel content, boolean installed) {
         JDialog dialog = new JDialog((Frame) null, PACK.installerTitle(), true);
         dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
@@ -508,24 +496,34 @@ public final class PackInstaller {
         return paths;
     }
 
-    private static JButton configButton() {
-        JButton button = new JButton("Choose configs\u2026") {
+    private static JButton button(String text, String tooltip, boolean primary) {
+        return button(text, tooltip, primary, false);
+    }
+
+    private static JButton button(String text, String tooltip, boolean primary, boolean sliders) {
+        JButton button = new JButton(text) {
             @Override protected void paintComponent(Graphics graphics) {
                 Graphics2D g = (Graphics2D) graphics.create();
                 try {
                     g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                     boolean active = getModel().isRollover() || isFocusOwner();
-                    g.setColor(getModel().isPressed() ? new Color(0xBCE3E5)
-                        : active ? new Color(0xD5F0F1) : new Color(0xEAF7F7));
+                    boolean pressed = getModel().isPressed() && getModel().isArmed();
+                    Color fill;
+                    if (!isEnabled()) fill = SURFACE;
+                    else if (primary) fill = pressed ? NAVY : active ? new Color(0x095861) : AQUA;
+                    else fill = pressed ? new Color(0xBCE3E5) : active ? new Color(0xD5F0F1) : new Color(0xEAF7F7);
+                    g.setColor(fill);
                     g.fillRoundRect(0, 0, getWidth(), getHeight(), 14, 14);
-                    g.setColor(active ? AQUA : new Color(0x92CACE));
+                    g.setColor(!isEnabled() ? BORDER : primary ? NAVY : active ? AQUA : new Color(0x92CACE));
                     g.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
-                    g.translate(12, getHeight() / 2);
-                    g.setColor(AQUA);
-                    g.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-                    for (int y = -5; y <= 5; y += 5) {
-                        g.drawLine(0, y, 14, y);
-                        g.fillOval(y == 0 ? 8 : 2, y - 2, 5, 5);
+                    if (sliders) {
+                        g.translate(12, getHeight() / 2);
+                        g.setColor(AQUA);
+                        g.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        for (int y = -5; y <= 5; y += 5) {
+                            g.drawLine(0, y, 14, y);
+                            g.fillOval(y == 0 ? 8 : 2, y - 2, 5, 5);
+                        }
                     }
                 } finally {
                     g.dispose();
@@ -536,11 +534,11 @@ public final class PackInstaller {
         button.setContentAreaFilled(false);
         button.setFocusPainted(false);
         button.setRolloverEnabled(true);
-        button.setForeground(AQUA);
+        button.setForeground(primary ? Color.WHITE : AQUA);
         button.setFont(button.getFont().deriveFont(Font.BOLD, 13f));
-        button.setBorder(BorderFactory.createEmptyBorder(8, 34, 8, 13));
+        button.setBorder(BorderFactory.createEmptyBorder(8, sliders ? 34 : 13, 8, 13));
         button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        button.setToolTipText("Select individual config files to install or update.");
+        button.setToolTipText(tooltip);
         return button;
     }
 
