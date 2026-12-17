@@ -1219,6 +1219,12 @@ public final class PackInstaller {
     }
 
     private static String resourceOptions(String existing, String preset, Map<String, byte[]> files) {
+        Set<String> selectedMods = new HashSet<>();
+        for (List<PackMod> group : List.of(PACK.requiredMods(), PACK.optionalMods())) {
+            for (PackMod mod : group) {
+                if (files.containsKey(mod.path())) selectedMods.add(mod.id());
+            }
+        }
         String result = existing;
         for (String line : preset.lines().toList()) {
             if (!line.startsWith("resourcePacks:") && !line.startsWith("incompatibleResourcePacks:")) continue;
@@ -1230,7 +1236,7 @@ public final class PackInstaller {
                     String id = element.getAsString();
                     String mod = id.split(":", 2)[0];
                     if (id.equals("vanilla") || id.startsWith("file/")
-                            || files.keySet().stream().anyMatch(x -> x.startsWith("mods/" + mod + "-")))
+                            || selectedMods.contains(mod))
                         selected.add(id);
                 }
                 value = selected.toString();
