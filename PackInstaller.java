@@ -729,8 +729,10 @@ public final class PackInstaller {
         return detail;
     }
 
-    private static Map<String, List<String>> installedModVersions(Path game) throws IOException {
-        Map<String, List<String>> versions = new HashMap<>();
+    private record InstalledMod(String version, Path jar) {}
+
+    private static Map<String, List<InstalledMod>> installedMods(Path game) throws IOException {
+        Map<String, List<InstalledMod>> versions = new HashMap<>();
         Path folder = game.resolve("mods");
         if (!Files.isDirectory(folder)) return versions;
         try (var files = Files.list(folder)) {
@@ -743,7 +745,7 @@ public final class PackInstaller {
                         JsonObject meta = JsonParser.parseReader(reader).getAsJsonObject();
                         String id = meta.get("id").getAsString();
                         String version = meta.get("version").getAsString();
-                        versions.computeIfAbsent(id, key -> new ArrayList<>()).add(version);
+                        versions.computeIfAbsent(id, key -> new ArrayList<>()).add(new InstalledMod(version, jar));
                     }
                 } catch (IOException | RuntimeException ignored) {
                     // Ignore unreadable JARs just as the install planner does.
@@ -780,7 +782,7 @@ public final class PackInstaller {
     }
 
     private static Set<String> initialSkippedMods(Path game, Map<String, Mod> details) throws IOException {
-        Set<String> enabled = new HashSet<>(installedModVersions(game).keySet());
+        Set<String> enabled = new HashSet<>(installedMods(game).keySet());
         enabled.retainAll(details.keySet());
         includeDependencies(details, enabled);
         Set<String> skipped = new HashSet<>(details.keySet());
@@ -810,7 +812,8 @@ public final class PackInstaller {
 
     private static void chooseMods(Component parent, Path game, Set<String> skipped,
                                    Map<String, Mod> details) throws IOException {
-        Map<String, List<String>> installed = installedModVersions(game);
+        Map<String, List<InstalledMod>> installed = installedMods(game);
+        Map<String, String> previous = managedFiles(hasInstallRecord(game) ? object(game.resolve(STATE)) : new JsonObject());
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
         JPanel rows = new JPanel(new GridLayout(0, 1));
         rows.setBackground(Color.WHITE);
@@ -824,7 +827,29 @@ public final class PackInstaller {
             JPanel heading = new JPanel(new BorderLayout(8, 0));
             heading.setOpaque(false);
             heading.add(box, BorderLayout.CENTER);
-            heading.add(modStatus(listed, installed.getOrDefault(listed.id(), List.of())), BorderLayout.EAST);
+            List<InstalledMod> copies = installed.getOrDefault(listed.id(), List.of());
+            JLabel status = modStatus(listed, copies.stream().map(InstalledMod::version).toList());
+            if (!copies.isEmpty()) {
+                int removable = 0;
+                for (InstalledMod copy : copies) {
+                    String path = "mods/" + copy.jar().getFileName();
+                    if (ownedUnchanged(previous, path, safePath(game, path))) removable++;
+                }
+                String original = status.getText();
+                Color color = status.getForeground();
+                String tooltip = status.getToolTipText();
+                boolean remove = removable > 0;
+                String explanation = remove ? removable + " of " + copies.size() + " copies will be removed on confirmation."
+                    : "The installer keeps modified or unmanaged files.";
+                Runnable update = () -> {
+                    status.setText(box.isSelected() ? original : remove ? "Marked for removal" : "Will be kept");
+                    status.setForeground(box.isSelected() ? color : remove ? RED : MUTED);
+                    status.setToolTipText(box.isSelected() ? tooltip : explanation);
+                };
+                box.addItemListener(event -> update.run());
+                update.run();
+            }
+            heading.add(status, BorderLayout.EAST);
             JPanel row = modTile(heading, filename(listed));
             String summary = detail.description();
             if (summary.isBlank()) summary = "No description provided by the author.";
@@ -1250,8 +1275,7 @@ public final class PackInstaller {
             installed = old.get("version").getAsString();
         if (installed != null && compareVersion(version, installed) < 0)
             throw new IOException("Pack " + installed + " is already installed. This bundle (" + version + ") is older.");
-        Map<String, String> previous = new TreeMap<>();
-        if (old.has("files")) old.getAsJsonObject("files").entrySet().forEach(e -> previous.put(e.getKey(), e.getValue().getAsString()));
+        Map<String, String> previous = managedFiles(old);
 
         Map<String, byte[]> files = new TreeMap<>();
         if (PACK.formatVersion() == 2) {
@@ -1681,7 +1705,13 @@ public final class PackInstaller {
             || (isConfig(name) ? replaceConfigs : ownedUnchanged(previous, name, path));
     }
 
-    private static boolean ownedUnchanged(Map<String, String> previous, String name, Path path) throws Exception {
+    private static Map<String, String> managedFiles(JsonObject old) {
+        Map<String, String> previous = new TreeMap<>();
+        if (old.has("files")) old.getAsJsonObject("files").entrySet().forEach(e -> previous.put(e.getKey(), e.getValue().getAsString()));
+        return previous;
+    }
+
+    private static boolean ownedUnchanged(Map<String, String> previous, String name, Path path) throws IOException {
         return previous.containsKey(name) && Files.isRegularFile(path)
             && previous.get(name).equals(hash(Files.readAllBytes(path)));
     }
