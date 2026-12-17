@@ -35,12 +35,13 @@ public final class PackInstaller {
     record OptionalContent(boolean resources, boolean shaders) {}
     record PackMod(String id, String name, String version, String path) {}
     record Choices(boolean extras, boolean resources, boolean shaders, boolean replaceConfigs, boolean keybinds,
-                   Set<String> skippedConfigs) {
+                   Set<String> skippedConfigs, Set<String> skippedMods) {
         Choices {
             skippedConfigs = Set.copyOf(skippedConfigs);
+            skippedMods = Set.copyOf(skippedMods);
         }
     }
-    record Mod(String id, String name, String version, Set<String> provides, Set<String> needs, List<Mod> embedded) {}
+    record Mod(String id, String name, String version, String description, Set<String> provides, Set<String> needs, List<Mod> embedded) {}
     record Plan(Path game, String version, Choices choices, Map<String, byte[]> files,
                 Map<String, String> previous, Map<String, Path> replacements, List<String> report) {}
     record Removal(Path game, Path launcher, List<String> files, Map<String, String> restores, List<String> report) {}
@@ -110,7 +111,7 @@ public final class PackInstaller {
         if ((args.length == 7 || args.length == 8) && args[0].equals("--test-install")) {
             Plan plan = plan(Path.of(args[1]), new Choices(
                 Boolean.parseBoolean(args[3]), Boolean.parseBoolean(args[4]), Boolean.parseBoolean(args[5]),
-                Boolean.parseBoolean(args[6]), args.length == 8 && Boolean.parseBoolean(args[7]), Set.of()));
+                Boolean.parseBoolean(args[6]), args.length == 8 && Boolean.parseBoolean(args[7]), Set.of(), Set.of()));
             plan.report().forEach(System.out::println);
             install(plan);
             return;
@@ -137,7 +138,7 @@ public final class PackInstaller {
 
     private static void show(InstallationLocation location) {
         LoaderEvidence evidence = loaderEvidence(location.game());
-        JCheckBox extras = checkBox("Extra client mods", true);
+        JCheckBox extras = checkBox("Install optional client mods", true);
         extras.setToolTipText("Adds optional client features such as chat heads, animations, and HUD overlays.");
         JCheckBox resources = checkBox("Resource packs and GUI themes", optionalContent.resources());
         resources.setEnabled(optionalContent.resources());
@@ -175,7 +176,19 @@ public final class PackInstaller {
             box.setForeground(INK);
             box.setFont(box.getFont().deriveFont(13f));
         }
-        settings.add(extras);
+        Set<String> skippedMods = new HashSet<>();
+        JButton chooseMods = button("Choose mods\u2026", "Choose individual client mods and their dependencies.", false, true);
+        chooseMods.addActionListener(event -> {
+            try {
+                chooseMods(chooseMods, skippedMods);
+                int total = PACK.optionalMods().size();
+                extras.setText("Install optional client mods (" + (total - skippedMods.size()) + "/" + total + ")");
+            } catch (IOException | RuntimeException error) {
+                JOptionPane.showMessageDialog(chooseMods, error.getMessage(), "Cannot list mods", JOptionPane.ERROR_MESSAGE);
+            }
+        });
+        extras.setEnabled(!PACK.optionalMods().isEmpty());
+        settings.add(selectionRow(extras, chooseMods));
         settings.add(resources);
         settings.add(shaders);
         settings.add(keybinds);
@@ -183,22 +196,14 @@ public final class PackInstaller {
         JButton chooseConfigs = button("Choose configs\u2026", "Select individual config files to install or update.", false, true);
         chooseConfigs.addActionListener(event -> {
             Choices current = new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
-                replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs);
+                replaceConfigs.isSelected(), keybinds.isSelected(), skippedConfigs, skippedMods);
             try {
                 chooseConfigs(chooseConfigs, location.game(), current, skippedConfigs);
             } catch (IOException error) {
                 JOptionPane.showMessageDialog(chooseConfigs, error.getMessage(), "Cannot list configs", JOptionPane.ERROR_MESSAGE);
             }
         });
-        JPanel configRow = new JPanel(new BorderLayout(8, 0));
-        configRow.setOpaque(false);
-        configRow.add(replaceConfigs, BorderLayout.CENTER);
-        configRow.add(chooseConfigs, BorderLayout.EAST);
-        // Reserve space before hiding the picker in the fixed-size window.
-        configRow.setPreferredSize(configRow.getPreferredSize());
-        chooseConfigs.setVisible(replaceConfigs.isSelected());
-        replaceConfigs.addItemListener(event -> chooseConfigs.setVisible(replaceConfigs.isSelected()));
-        settings.add(configRow);
+        settings.add(selectionRow(replaceConfigs, chooseConfigs));
         JButton preview = button("Preview Mods", "Lists all bundled mods and their versions.", false);
         preview.addActionListener(event -> showModPreview(preview));
         JPanel content = new JPanel(new BorderLayout());
@@ -234,7 +239,7 @@ public final class PackInstaller {
             Plan plan = plan(gameFolder,
                 new Choices(extras.isSelected(), resources.isSelected(), shaders.isSelected(),
                     replaceConfigs.isSelected(), keybinds.isSelected(),
-                    replaceConfigs.isSelected() ? skippedConfigs : Set.of()));
+                    replaceConfigs.isSelected() ? skippedConfigs : Set.of(), skippedMods));
             if (!confirm(plan.report(), "Review " + plan.version())) return;
             install(plan);
             JOptionPane.showMessageDialog(null, "Pack " + plan.version()
@@ -651,6 +656,123 @@ public final class PackInstaller {
         dialog.setLocationRelativeTo(parent);
         dialog.setVisible(true);
         return accepted[0];
+    }
+
+    private static JPanel selectionRow(JCheckBox option, JButton picker) {
+        JPanel row = new JPanel(new BorderLayout(8, 0));
+        row.setOpaque(false);
+        row.add(option, BorderLayout.CENTER);
+        row.add(picker, BorderLayout.EAST);
+        row.setPreferredSize(row.getPreferredSize());
+        picker.setVisible(option.isEnabled() && option.isSelected());
+        option.addItemListener(event -> picker.setVisible(option.isEnabled() && option.isSelected()));
+        return row;
+    }
+
+    private static Map<String, Mod> optionalDetails() throws IOException {
+        Map<String, Mod> details = new HashMap<>();
+        if (PACK.formatVersion() == 2) {
+            try (ZipFile zip = new ZipFile(assets.toFile())) {
+                for (PackMod listed : PACK.optionalMods()) {
+                    ZipEntry entry = zip.getEntry(listed.path());
+                    if (entry == null) throw new IOException("Missing mod: " + listed.path());
+                    try (InputStream input = zip.getInputStream(entry)) {
+                        details.put(listed.id(), mod(input.readAllBytes()));
+                    }
+                }
+            }
+        } else {
+            try (ZipInputStream zip = new ZipInputStream(asset(PACK.optionalArchive()))) {
+                for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                    if (!isMod(entry.getName())) continue;
+                    Mod detail = mod(zip.readAllBytes());
+                    details.put(detail.id(), detail);
+                }
+            }
+        }
+        return details;
+    }
+
+    private static void chooseMods(Component parent, Set<String> skipped) throws IOException {
+        Map<String, Mod> details = optionalDetails();
+        Map<String, JCheckBox> boxes = new LinkedHashMap<>();
+        JPanel rows = new JPanel(new GridLayout(0, 1));
+        rows.setBackground(Color.WHITE);
+        for (PackMod listed : PACK.optionalMods().stream()
+                .sorted(Comparator.comparing(PackMod::name, String.CASE_INSENSITIVE_ORDER)).toList()) {
+            Mod detail = details.get(listed.id());
+            if (detail == null) throw new IOException("Missing mod: " + listed.path());
+            JCheckBox box = checkBox(listed.name(), !skipped.contains(listed.id()));
+            box.putClientProperty("html.disable", true);
+            box.setFont(box.getFont().deriveFont(Font.BOLD));
+            boxes.put(listed.id(), box);
+            JPanel row = new JPanel(new BorderLayout(0, 2));
+            row.setBackground(Color.WHITE);
+            row.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, BORDER),
+                BorderFactory.createEmptyBorder(5, 8, 7, 8)));
+            row.add(box, BorderLayout.NORTH);
+            String summary = detail.description();
+            if (summary.isBlank()) summary = "No description provided by the author.";
+            if (summary.length() > 120) {
+                int end = summary.lastIndexOf(' ', 117);
+                summary = summary.substring(0, end > 0 ? end : 117).stripTrailing() + "...";
+            }
+            JTextArea description = new JTextArea(summary, 2, 1);
+            description.setFont(box.getFont().deriveFont(Font.PLAIN, 12f));
+            description.setEditable(false);
+            description.setFocusable(false);
+            description.setForeground(INK);
+            description.setLineWrap(true);
+            description.setWrapStyleWord(true);
+            description.setBorder(BorderFactory.createEmptyBorder(0, 32, 0, 0));
+            row.add(description, BorderLayout.CENTER);
+            JLabel file = label(Path.of(listed.path()).getFileName().toString(), MUTED, 11, false);
+            file.setBorder(BorderFactory.createEmptyBorder(0, 32, 0, 0));
+            row.add(file, BorderLayout.SOUTH);
+            rows.add(row);
+        }
+        Map<String, String> providers = new HashMap<>();
+        for (Mod mod : details.values()) {
+            for (String id : mod.provides()) providers.putIfAbsent(id, mod.id());
+        }
+        JLabel hint = label(" ", MUTED, 12, false);
+        Runnable refresh = () -> {
+            Set<String> enabled = new HashSet<>();
+            boxes.forEach((id, box) -> { if (box.isSelected()) enabled.add(id); });
+            Deque<String> pending = new ArrayDeque<>(enabled);
+            Set<String> locked = new HashSet<>();
+            while (!pending.isEmpty()) {
+                Mod mod = details.get(pending.removeFirst());
+                for (String dependency : mod.needs()) {
+                    if (mod.provides().contains(dependency)) continue;
+                    String id = boxes.containsKey(dependency) ? dependency : providers.get(dependency);
+                    if (id == null) continue;
+                    locked.add(id);
+                    if (enabled.add(id)) pending.addLast(id);
+                }
+            }
+            boxes.forEach((id, box) -> {
+                box.setSelected(enabled.contains(id));
+                box.setEnabled(!locked.contains(id));
+                box.setToolTipText(locked.contains(id) ? "Required by another selected mod." : null);
+            });
+            hint.setText(enabled.size() + " of " + boxes.size() + " selected. Required libraries are checked automatically.");
+        };
+        boxes.values().forEach(box -> box.addActionListener(event -> refresh.run()));
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
+        for (boolean select : new boolean[]{true, false}) {
+            JButton toggle = button(select ? "Select all" : "Clear all",
+                select ? "Include all optional mods." : "Skip all optional mods.", false);
+            toggle.addActionListener(event -> {
+                boxes.values().forEach(box -> box.setSelected(select));
+                refresh.run();
+            });
+            toolbar.add(toggle);
+        }
+        refresh.run();
+        if (!listDialog(parent, "Choose optional client mods", toolbar, rows, hint, true)) return;
+        skipped.clear();
+        boxes.forEach((id, box) -> { if (!box.isSelected()) skipped.add(id); });
     }
 
     private static void chooseConfigs(Component parent, Path game, Choices choices,
@@ -1208,7 +1330,27 @@ public final class PackInstaller {
             || name.startsWith("resourcepacks/") || name.startsWith("shaderpacks/");
     }
 
+    private static String configOwner(String path) {
+        if (path.equals("diorama/config.json")) return "diorama";
+        String stem = path.split("/", 3)[1].split("\\.", 2)[0]
+            .replaceFirst("[-_](client|common|config)$", "").replaceAll("[-_]", "");
+        for (PackMod mod : PACK.optionalMods()) {
+            if (stem.equalsIgnoreCase(mod.id().replaceAll("[-_]", ""))
+                    || stem.equalsIgnoreCase(mod.name().replaceAll("[^a-zA-Z0-9]", ""))) return mod.id();
+        }
+        return "";
+    }
+
     private static boolean selected(String name, Choices options) {
+        if (options.extras() && !options.skippedMods().isEmpty()) {
+            if (isMod(name)) {
+                for (PackMod mod : PACK.optionalMods())
+                    if (mod.path().equals(name)) return !options.skippedMods().contains(mod.id());
+            }
+            if (isConfig(name) && options.skippedMods().contains(configOwner(name))) return false;
+            if (isConfig(name) && options.skippedMods().size() == PACK.optionalMods().size()
+                    && !PACK.shaderFiles().contains(name) && !PACK.sharedVisualFiles().contains(name)) return false;
+        }
         if (name.equals("keybind-options.txt")) return options.keybinds();
         if (name.startsWith("resourcepacks/") || name.equals("resource-pack-options.txt")) return options.resources();
         if (name.startsWith("shaderpacks/")) return options.shaders();
@@ -1454,7 +1596,10 @@ public final class PackInstaller {
             provides.addAll(sub.provides());
             needs.addAll(sub.needs());
         }
-        return new Mod(id, nameLabel, version, provides, needs, embedded);
+        JsonElement description = meta.get("description");
+        String summary = description != null && description.isJsonPrimitive()
+            ? description.getAsString().strip().replaceAll("\\s+", " ") : "";
+        return new Mod(id, nameLabel, version, summary, provides, needs, embedded);
     }
 
     private static boolean isMod(String name) { return name.startsWith("mods/") && name.endsWith(".jar"); }
