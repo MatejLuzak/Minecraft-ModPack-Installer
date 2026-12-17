@@ -742,10 +742,28 @@ public final class PackInstaller {
         return versions;
     }
 
+    private static String modUpdateStatus(String installed, String offered) {
+        // Compare numeric releases with matching qualifiers, ignoring build metadata.
+        var pattern = java.util.regex.Pattern.compile("[vV]?([0-9]+(?:[.][0-9]+)*)([^+]*)(?:[+].*)?");
+        var local = pattern.matcher(installed);
+        var pack = pattern.matcher(offered);
+        if (local.matches() && pack.matches() && local.group(2).equals(pack.group(2))) {
+            String[] a = local.group(1).split("[.]"), b = pack.group(1).split("[.]");
+            for (int i = 0; i < Math.max(a.length, b.length); i++) {
+                int diff = new java.math.BigInteger(i < a.length ? a[i] : "0")
+                    .compareTo(new java.math.BigInteger(i < b.length ? b[i] : "0"));
+                if (diff < 0) return "New version available";
+                if (diff > 0) return "Newer version installed";
+            }
+        }
+        return "Check version";
+    }
+
     private static JLabel modStatus(PackMod mod, List<String> versions) {
         if (versions.isEmpty()) return label("Not installed", RED, 12, true);
         if (versions.size() == 1 && versions.contains(mod.version())) return label("Installed", GREEN, 12, true);
-        JLabel status = label(versions.size() > 1 ? "Multiple copies" : "Different version", YELLOW, 12, true);
+        JLabel status = label(versions.size() > 1 ? "Multiple copies"
+            : modUpdateStatus(versions.get(0), mod.version()), YELLOW, 12, true);
         status.setToolTipText("Installed: " + String.join(", ", versions));
         return status;
     }
