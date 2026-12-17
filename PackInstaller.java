@@ -178,13 +178,24 @@ public final class PackInstaller {
             box.setForeground(INK);
             box.setFont(box.getFont().deriveFont(13f));
         }
-        Set<String> skippedMods = new HashSet<>();
+        Set<String> skippedMods;
+        Map<String, Mod> details;
+        try {
+            details = optionalDetails();
+            skippedMods = initialSkippedMods(location.game(), details);
+        } catch (IOException | RuntimeException error) {
+            JOptionPane.showMessageDialog(null, error.getMessage(), "Cannot list mods", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        int total = PACK.optionalMods().size();
+        Runnable updateCount = () -> extras.setText("Install optional client mods ("
+            + (total - skippedMods.size()) + "/" + total + ")");
+        updateCount.run();
         JButton chooseMods = button("Choose mods\u2026", "Choose individual client mods and their dependencies.", false, true);
         chooseMods.addActionListener(event -> {
             try {
-                chooseMods(chooseMods, location.game(), skippedMods);
-                int total = PACK.optionalMods().size();
-                extras.setText("Install optional client mods (" + (total - skippedMods.size()) + "/" + total + ")");
+                chooseMods(chooseMods, location.game(), skippedMods, details);
+                updateCount.run();
             } catch (IOException | RuntimeException error) {
                 JOptionPane.showMessageDialog(chooseMods, error.getMessage(), "Cannot list mods", JOptionPane.ERROR_MESSAGE);
             }
@@ -768,9 +779,38 @@ public final class PackInstaller {
         return status;
     }
 
-    private static void chooseMods(Component parent, Path game, Set<String> skipped) throws IOException {
+    private static Set<String> initialSkippedMods(Path game, Map<String, Mod> details) throws IOException {
+        Set<String> enabled = new HashSet<>(installedModVersions(game).keySet());
+        enabled.retainAll(details.keySet());
+        includeDependencies(details, enabled);
+        Set<String> skipped = new HashSet<>(details.keySet());
+        skipped.removeAll(enabled);
+        return skipped;
+    }
+
+    private static Set<String> includeDependencies(Map<String, Mod> details, Set<String> enabled) {
+        Map<String, String> providers = new HashMap<>();
+        for (Mod mod : details.values()) {
+            for (String id : mod.provides()) providers.putIfAbsent(id, mod.id());
+        }
+        Deque<String> pending = new ArrayDeque<>(enabled);
+        Set<String> locked = new HashSet<>();
+        while (!pending.isEmpty()) {
+            Mod mod = details.get(pending.removeFirst());
+            for (String dependency : mod.needs()) {
+                if (mod.provides().contains(dependency)) continue;
+                String id = details.containsKey(dependency) ? dependency : providers.get(dependency);
+                if (id == null) continue;
+                locked.add(id);
+                if (enabled.add(id)) pending.addLast(id);
+            }
+        }
+        return locked;
+    }
+
+    private static void chooseMods(Component parent, Path game, Set<String> skipped,
+                                   Map<String, Mod> details) throws IOException {
         Map<String, List<String>> installed = installedModVersions(game);
-        Map<String, Mod> details = optionalDetails();
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
         JPanel rows = new JPanel(new GridLayout(0, 1));
         rows.setBackground(Color.WHITE);
@@ -803,26 +843,11 @@ public final class PackInstaller {
             row.add(description, BorderLayout.CENTER);
             rows.add(row);
         }
-        Map<String, String> providers = new HashMap<>();
-        for (Mod mod : details.values()) {
-            for (String id : mod.provides()) providers.putIfAbsent(id, mod.id());
-        }
         JLabel hint = label(" ", MUTED, 12, false);
         Runnable refresh = () -> {
             Set<String> enabled = new HashSet<>();
             boxes.forEach((id, box) -> { if (box.isSelected()) enabled.add(id); });
-            Deque<String> pending = new ArrayDeque<>(enabled);
-            Set<String> locked = new HashSet<>();
-            while (!pending.isEmpty()) {
-                Mod mod = details.get(pending.removeFirst());
-                for (String dependency : mod.needs()) {
-                    if (mod.provides().contains(dependency)) continue;
-                    String id = boxes.containsKey(dependency) ? dependency : providers.get(dependency);
-                    if (id == null) continue;
-                    locked.add(id);
-                    if (enabled.add(id)) pending.addLast(id);
-                }
-            }
+            Set<String> locked = includeDependencies(details, enabled);
             boxes.forEach((id, box) -> {
                 box.setSelected(enabled.contains(id));
                 box.setEnabled(!locked.contains(id));
