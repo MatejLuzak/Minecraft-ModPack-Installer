@@ -106,7 +106,7 @@ public final class PackInstaller {
         if (args.length == 1 && args[0].equals("--list-mods")) {
             previewMods().forEach((group, entries) -> {
                 System.out.println(group);
-                entries.forEach(System.out::println);
+                entries.forEach(m -> System.out.println(m.title() + "  [" + m.id() + "]"));
             });
             return;
         }
@@ -290,7 +290,7 @@ public final class PackInstaller {
         };
         emblem.setPreferredSize(new Dimension(52, 52));
         titleRow.add(emblem, BorderLayout.WEST);
-        JPanel heading = new JPanel(new GridLayout(0, 1, 0, 2));
+        JPanel heading = new JPanel(new GridLayout(0, 1));
         heading.setOpaque(false);
         heading.add(label(PACK.installerTitle(), Color.WHITE, 25, true));
         heading.add(label(PACK.name(), new Color(0xB6E9E8), 13, false));
@@ -695,24 +695,42 @@ public final class PackInstaller {
         return details;
     }
 
+    private static String filename(PackMod mod) {
+        String path = mod.path();
+        return path == null ? mod.id() : path.substring(path.lastIndexOf('/') + 1);
+    }
+
+    private static JPanel modTile(JComponent heading, String filename) {
+        JPanel row = new JPanel(new BorderLayout(0, 2));
+        row.setBackground(Color.WHITE);
+        row.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, BORDER),
+            BorderFactory.createEmptyBorder(5, 8, 7, 8)));
+        row.add(heading, BorderLayout.NORTH);
+        JLabel file = label(filename, MUTED, 11, false);
+        file.setBorder(BorderFactory.createEmptyBorder(0, 32, 0, 0));
+        row.add(file, BorderLayout.SOUTH);
+        return row;
+    }
+
+    private static JLabel tileDetail(String text) {
+        JLabel detail = label(text, INK, 12, false);
+        detail.setBorder(BorderFactory.createEmptyBorder(0, 32, 0, 0));
+        return detail;
+    }
+
     private static void chooseMods(Component parent, Set<String> skipped) throws IOException {
         Map<String, Mod> details = optionalDetails();
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
         JPanel rows = new JPanel(new GridLayout(0, 1));
         rows.setBackground(Color.WHITE);
-        for (PackMod listed : PACK.optionalMods().stream()
-                .sorted(Comparator.comparing(PackMod::name, String.CASE_INSENSITIVE_ORDER)).toList()) {
+        for (PackMod listed : sortedMods(PACK.optionalMods())) {
             Mod detail = details.get(listed.id());
             if (detail == null) throw new IOException("Missing mod: " + listed.path());
             JCheckBox box = checkBox(listed.title(), !skipped.contains(listed.id()));
             box.putClientProperty("html.disable", true);
             box.setFont(box.getFont().deriveFont(Font.BOLD));
             boxes.put(listed.id(), box);
-            JPanel row = new JPanel(new BorderLayout(0, 2));
-            row.setBackground(Color.WHITE);
-            row.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, BORDER),
-                BorderFactory.createEmptyBorder(5, 8, 7, 8)));
-            row.add(box, BorderLayout.NORTH);
+            JPanel row = modTile(box, filename(listed));
             String summary = detail.description();
             if (summary.isBlank()) summary = "No description provided by the author.";
             if (summary.length() > 120) {
@@ -728,9 +746,6 @@ public final class PackInstaller {
             description.setWrapStyleWord(true);
             description.setBorder(BorderFactory.createEmptyBorder(0, 32, 0, 0));
             row.add(description, BorderLayout.CENTER);
-            JLabel file = label(Path.of(listed.path()).getFileName().toString(), MUTED, 11, false);
-            file.setBorder(BorderFactory.createEmptyBorder(0, 32, 0, 0));
-            row.add(file, BorderLayout.SOUTH);
             rows.add(row);
         }
         Map<String, String> providers = new HashMap<>();
@@ -780,7 +795,7 @@ public final class PackInstaller {
     private static void chooseConfigs(Component parent, Path game, Choices choices,
                                       Set<String> skipped) throws IOException {
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
-        JPanel rows = new JPanel(new GridLayout(0, 1, 0, 2));
+        JPanel rows = new JPanel(new GridLayout(0, 1));
         rows.setBackground(Color.WHITE);
         JsonObject state = hasInstallRecord(game) ? object(game.resolve(STATE)) : new JsonObject();
         JsonObject history = state.has("knownConfigs") && state.get("knownConfigs").isJsonObject()
@@ -798,17 +813,13 @@ public final class PackInstaller {
             box.setForeground(INK);
             box.setToolTipText("Uncheck to leave this file untouched.");
             boxes.put(path, box);
-            JPanel row = new JPanel(new BorderLayout(8, 0));
-            row.setOpaque(false);
-            row.add(box, BorderLayout.CENTER);
-            JLabel file = label(path + "   (" + action + ")", MUTED, 12, false);
-            file.setBorder(BorderFactory.createEmptyBorder(0, 32, 4, 0));
-            row.add(file, BorderLayout.SOUTH);
+            JPanel heading = new JPanel(new BorderLayout(8, 0));
+            heading.setOpaque(false);
+            heading.add(box, BorderLayout.CENTER);
             JLabel badge = configBadge(history, path, entry.getValue());
-            if (badge != null) {
-                row.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 6));
-                row.add(badge, BorderLayout.EAST);
-            }
+            if (badge != null) heading.add(badge, BorderLayout.EAST);
+            JPanel row = modTile(heading, path);
+            row.add(tileDetail(action), BorderLayout.CENTER);
             rows.add(row);
         }
         if (boxes.isEmpty()) {
@@ -832,14 +843,17 @@ public final class PackInstaller {
 
     private static void showModPreview(Component parent) {
         JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
-        JList<String> mods = new JList<>();
-        mods.setFixedCellHeight(28);
-        mods.setFont(mods.getFont().deriveFont(Font.PLAIN, 13f));
-        mods.setForeground(INK);
+        JList<PackMod> mods = new JList<>();
         mods.setBackground(Color.WHITE);
         mods.setSelectionBackground(new Color(0xD5F0F1));
-        mods.setSelectionForeground(NAVY);
-        mods.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+        mods.setCellRenderer((list, mod, index, selected, focused) -> {
+            JLabel title = label(mod.title(), INK, 13, true);
+            title.setBorder(BorderFactory.createEmptyBorder(4, 32, 4, 0));
+            JPanel row = modTile(title, filename(mod));
+            row.add(tileDetail("Mod ID: " + mod.id()), BorderLayout.CENTER);
+            if (selected) row.setBackground(list.getSelectionBackground());
+            return row;
+        });
         JLabel hint = label(" ", MUTED, 12, false);
         List<JButton> groups = new ArrayList<>();
         previewMods().forEach((group, entries) -> {
@@ -853,7 +867,7 @@ public final class PackInstaller {
             toolbar.add(tab);
             tab.addActionListener(event -> {
                 groups.forEach(groupButton -> groupButton.setSelected(groupButton == tab));
-                mods.setListData(entries.toArray(String[]::new));
+                mods.setListData(entries.toArray(PackMod[]::new));
                 if (!entries.isEmpty()) mods.ensureIndexIsVisible(0);
                 hint.setText(description);
             });
@@ -863,17 +877,16 @@ public final class PackInstaller {
         listDialog(parent, "Preview mods", toolbar, mods, hint, false);
     }
 
-    private static Map<String, List<String>> previewMods() {
-        Map<String, List<String>> preview = new LinkedHashMap<>();
-        preview.put("Required", modLabels(PACK.requiredMods()));
-        preview.put("Optional", modLabels(PACK.optionalMods()));
-        preview.put("Bundled dependencies", modLabels(PACK.bundledDependencies()));
+    private static Map<String, List<PackMod>> previewMods() {
+        Map<String, List<PackMod>> preview = new LinkedHashMap<>();
+        preview.put("Required", sortedMods(PACK.requiredMods()));
+        preview.put("Optional", sortedMods(PACK.optionalMods()));
+        preview.put("Bundled dependencies", sortedMods(PACK.bundledDependencies()));
         return preview;
     }
 
-    private static List<String> modLabels(List<PackMod> mods) {
-        return mods.stream().map(m -> m.title() + "  [" + m.id() + "]")
-            .sorted(String.CASE_INSENSITIVE_ORDER).toList();
+    private static List<PackMod> sortedMods(List<PackMod> mods) {
+        return mods.stream().sorted(Comparator.comparing(PackMod::name, String.CASE_INSENSITIVE_ORDER)).toList();
     }
 
     private static boolean confirm(List<String> report, String title) {
