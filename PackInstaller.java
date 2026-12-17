@@ -907,8 +907,9 @@ public final class PackInstaller {
             ? state.getAsJsonObject("knownConfigs") : null;
         for (var entry : configHashes(choices).entrySet()) {
             String path = entry.getKey();
-            boolean exists = Files.exists(safePath(game, path));
-            String action = exists ? (choices.replaceConfigs() ? "Replace" : "Keep existing") : "Install";
+            Path local = safePath(game, path);
+            boolean exists = Files.exists(local);
+            boolean matches = Files.isRegularFile(local) && entry.getValue().equals(hash(Files.readAllBytes(local)));
             PackMod owner = configDisplayMod(path);
             JCheckBox box = checkBox(owner == null ? "Unknown mod  \u2022  Version unavailable" : owner.title(),
                 !skipped.contains(path));
@@ -922,10 +923,24 @@ public final class PackInstaller {
             heading.setOpaque(false);
             heading.add(box, BorderLayout.CENTER);
             JLabel badge = configBadge(history, path, entry.getValue());
-            if (badge != null) heading.add(badge, BorderLayout.EAST);
-            JPanel row = modTile(heading, path);
-            row.add(tileDetail(action), BorderLayout.CENTER);
-            rows.add(row);
+            JLabel status = label("", MUTED, 12, true);
+            Runnable refresh = () -> {
+                if (!box.isSelected() || (exists && !choices.replaceConfigs())) {
+                    status.setText(exists ? "Will be kept" : "Skipped");
+                    status.setForeground(MUTED);
+                } else {
+                    status.setText(matches ? "Up to date" : exists ? "Will be replaced" : "Will be installed");
+                    status.setForeground(matches ? GREEN : exists ? YELLOW : AQUA);
+                }
+            };
+            box.addItemListener(event -> refresh.run());
+            refresh.run();
+            JPanel indicators = new JPanel(new BorderLayout(8, 0));
+            indicators.setOpaque(false);
+            if (badge != null) indicators.add(badge, BorderLayout.WEST);
+            indicators.add(status, BorderLayout.EAST);
+            heading.add(indicators, BorderLayout.EAST);
+            rows.add(modTile(heading, path));
         }
         if (boxes.isEmpty()) {
             JOptionPane.showMessageDialog(parent, "No configs are available for the selected options.");
