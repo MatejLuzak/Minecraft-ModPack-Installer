@@ -33,7 +33,9 @@ public final class PackInstaller {
                     String loaderMetadata, List<PackMod> requiredMods, List<PackMod> optionalMods,
                     List<PackMod> bundledDependencies, List<String> requiredFiles, List<String> optionalFiles) {}
     record OptionalContent(boolean resources, boolean shaders) {}
-    record PackMod(String id, String name, String version, String path) {}
+    record PackMod(String id, String name, String version, String path) {
+        String title() { return name + "  \u2022  " + version; }
+    }
     record Choices(boolean extras, boolean resources, boolean shaders, boolean replaceConfigs, boolean keybinds,
                    Set<String> skippedConfigs, Set<String> skippedMods) {
         Choices {
@@ -702,7 +704,7 @@ public final class PackInstaller {
                 .sorted(Comparator.comparing(PackMod::name, String.CASE_INSENSITIVE_ORDER)).toList()) {
             Mod detail = details.get(listed.id());
             if (detail == null) throw new IOException("Missing mod: " + listed.path());
-            JCheckBox box = checkBox(listed.name(), !skipped.contains(listed.id()));
+            JCheckBox box = checkBox(listed.title(), !skipped.contains(listed.id()));
             box.putClientProperty("html.disable", true);
             box.setFont(box.getFont().deriveFont(Font.BOLD));
             boxes.put(listed.id(), box);
@@ -787,7 +789,11 @@ public final class PackInstaller {
             String path = entry.getKey();
             boolean exists = Files.exists(safePath(game, path));
             String action = exists ? (choices.replaceConfigs() ? "Replace" : "Keep existing") : "Install";
-            JCheckBox box = checkBox(path + "   (" + action + ")", !skipped.contains(path));
+            PackMod owner = configDisplayMod(path);
+            JCheckBox box = checkBox(owner == null ? "Unknown mod  \u2022  Version unavailable" : owner.title(),
+                !skipped.contains(path));
+            box.putClientProperty("html.disable", true);
+            box.setFont(box.getFont().deriveFont(Font.BOLD));
             box.setOpaque(false);
             box.setForeground(INK);
             box.setToolTipText("Uncheck to leave this file untouched.");
@@ -795,6 +801,9 @@ public final class PackInstaller {
             JPanel row = new JPanel(new BorderLayout(8, 0));
             row.setOpaque(false);
             row.add(box, BorderLayout.CENTER);
+            JLabel file = label(path + "   (" + action + ")", MUTED, 12, false);
+            file.setBorder(BorderFactory.createEmptyBorder(0, 32, 4, 0));
+            row.add(file, BorderLayout.SOUTH);
             JLabel badge = configBadge(history, path, entry.getValue());
             if (badge != null) {
                 row.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 6));
@@ -863,7 +872,7 @@ public final class PackInstaller {
     }
 
     private static List<String> modLabels(List<PackMod> mods) {
-        return mods.stream().map(m -> m.name() + "  " + m.version() + "  [" + m.id() + "]")
+        return mods.stream().map(m -> m.title() + "  [" + m.id() + "]")
             .sorted(String.CASE_INSENSITIVE_ORDER).toList();
     }
 
@@ -1328,6 +1337,32 @@ public final class PackInstaller {
         return name.equals("resource-pack-options.txt") || name.equals("keybind-options.txt") || name.equals("diorama/config.json")
             || name.startsWith("mods/") || name.startsWith("config/")
             || name.startsWith("resourcepacks/") || name.startsWith("shaderpacks/");
+    }
+
+    // Display aliases must never affect file selection or removal.
+    private static PackMod configDisplayMod(String path) {
+        String stem = path.equals("diorama/config.json") ? "diorama"
+            : path.split("/", 3)[1].split("\\.", 2)[0].toLowerCase(Locale.ROOT);
+        String alias = switch (stem) {
+            case "yacl" -> "yet_another_config_lib_v3";
+            case "skinlayers" -> "skinlayers3d";
+            case "emf_compat" -> "emf_compat_core";
+            case "wanderingtraveler" -> "wanderingtraveler_monolith";
+            case "punchy_sdl_keys" -> "punchy";
+            default -> stem.replaceFirst("[-_](client|common|config|options|mixins|excluded|trees)$", "");
+        };
+        var groups = List.of(PACK.requiredMods(), PACK.optionalMods(), PACK.bundledDependencies());
+        for (String key : List.of(stem, alias)) {
+            for (var group : groups)
+                for (PackMod mod : group)
+                    if (key.equalsIgnoreCase(mod.id())) return mod;
+            String normalized = key.replaceAll("[-_]", "");
+            for (var group : groups)
+                for (PackMod mod : group)
+                    if (normalized.equalsIgnoreCase(mod.id().replaceAll("[-_]", ""))
+                            || normalized.equalsIgnoreCase(mod.name().replaceAll("[^a-zA-Z0-9]", ""))) return mod;
+        }
+        return null;
     }
 
     private static String configOwner(String path) {
