@@ -152,7 +152,7 @@ public final class PackInstaller {
         shaders.setToolTipText(optionalContent.shaders()
             ? "Installs the included shader packs and presets."
             : "This modpack has no shader packs.");
-        JCheckBox replaceConfigs = checkBox("Replace existing selected configs", false);
+        JCheckBox replaceConfigs = checkBox("Apply modpack configs", false);
         replaceConfigs.setToolTipText("Overwrites matching mod settings with pack defaults. Leave unchecked to keep yours.");
         boolean hasKeybinds = PACK.optionalFiles() != null && PACK.optionalFiles().contains("keybind-options.txt");
         JCheckBox keybinds = checkBox("Apply modpack keybinds", hasKeybinds);
