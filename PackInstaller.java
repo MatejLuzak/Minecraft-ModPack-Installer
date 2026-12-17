@@ -182,7 +182,7 @@ public final class PackInstaller {
         JButton chooseMods = button("Choose mods\u2026", "Choose individual client mods and their dependencies.", false, true);
         chooseMods.addActionListener(event -> {
             try {
-                chooseMods(chooseMods, skippedMods);
+                chooseMods(chooseMods, location.game(), skippedMods);
                 int total = PACK.optionalMods().size();
                 extras.setText("Install optional client mods (" + (total - skippedMods.size()) + "/" + total + ")");
             } catch (IOException | RuntimeException error) {
@@ -718,7 +718,40 @@ public final class PackInstaller {
         return detail;
     }
 
-    private static void chooseMods(Component parent, Set<String> skipped) throws IOException {
+    private static Map<String, List<String>> installedModVersions(Path game) throws IOException {
+        Map<String, List<String>> versions = new HashMap<>();
+        Path folder = game.resolve("mods");
+        if (!Files.isDirectory(folder)) return versions;
+        try (var files = Files.list(folder)) {
+            for (Path jar : files.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".jar")
+                    && !p.getFileName().toString().startsWith(".")).sorted().toList()) {
+                try (ZipFile zip = new ZipFile(jar.toFile())) {
+                    ZipEntry entry = zip.getEntry("fabric.mod.json");
+                    if (entry == null) continue;
+                    try (Reader reader = new InputStreamReader(zip.getInputStream(entry), StandardCharsets.UTF_8)) {
+                        JsonObject meta = JsonParser.parseReader(reader).getAsJsonObject();
+                        String id = meta.get("id").getAsString();
+                        String version = meta.get("version").getAsString();
+                        versions.computeIfAbsent(id, key -> new ArrayList<>()).add(version);
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // Ignore unreadable JARs just as the install planner does.
+                }
+            }
+        }
+        return versions;
+    }
+
+    private static JLabel modStatus(PackMod mod, List<String> versions) {
+        if (versions.isEmpty()) return label("Not installed", RED, 12, true);
+        if (versions.size() == 1 && versions.contains(mod.version())) return label("Installed", GREEN, 12, true);
+        JLabel status = label(versions.size() > 1 ? "Multiple copies" : "Different version", YELLOW, 12, true);
+        status.setToolTipText("Installed: " + String.join(", ", versions));
+        return status;
+    }
+
+    private static void chooseMods(Component parent, Path game, Set<String> skipped) throws IOException {
+        Map<String, List<String>> installed = installedModVersions(game);
         Map<String, Mod> details = optionalDetails();
         Map<String, JCheckBox> boxes = new LinkedHashMap<>();
         JPanel rows = new JPanel(new GridLayout(0, 1));
@@ -730,7 +763,11 @@ public final class PackInstaller {
             box.putClientProperty("html.disable", true);
             box.setFont(box.getFont().deriveFont(Font.BOLD));
             boxes.put(listed.id(), box);
-            JPanel row = modTile(box, filename(listed));
+            JPanel heading = new JPanel(new BorderLayout(8, 0));
+            heading.setOpaque(false);
+            heading.add(box, BorderLayout.CENTER);
+            heading.add(modStatus(listed, installed.getOrDefault(listed.id(), List.of())), BorderLayout.EAST);
+            JPanel row = modTile(heading, filename(listed));
             String summary = detail.description();
             if (summary.isBlank()) summary = "No description provided by the author.";
             if (summary.length() > 120) {
