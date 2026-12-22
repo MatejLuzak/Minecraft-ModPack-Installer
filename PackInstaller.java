@@ -124,8 +124,11 @@ public final class PackInstaller {
             uninstall(removal);
             return;
         }
-        InstallationLocation location = requestedLocation(args);
-        runGui(() -> show(location), 0);
+        List<InstallationLocation> targets = args.length == 0 ? locations() : List.of(requestedLocation(args));
+        runGui(() -> {
+            InstallationLocation location = chooseLocation(targets);
+            if (location != null) show(location);
+        }, 0);
     }
 
     private static void runGui(Runnable task, int closedStatus) throws Exception {
@@ -1048,12 +1051,116 @@ public final class PackInstaller {
     }
 
     private static InstallationLocation requestedLocation(String[] args) throws IOException {
-        if (args.length == 0) return detectLocation();
+        if (args.length == 0) return preferredLocation(locations());
         if (args.length != 2 || !args[0].equals("--game-dir"))
             throw new IOException("Usage: java -jar Triton-ModPack-Installer.jar [--game-dir <folder>]");
         Path game = Path.of(args[1]).toAbsolutePath().normalize();
         if (!Files.isDirectory(game)) throw new IOException("Game folder does not exist: " + game);
         return new InstallationLocation(System.getProperty("os.name"), "Explicit game folder", game, game);
+    }
+
+    private static boolean prismFolder(Path game) {
+        return game.getParent() != null && Set.of("minecraft", ".minecraft").contains(game.getFileName().toString())
+            && Files.isRegularFile(game.getParent().resolve("mmc-pack.json"));
+    }
+
+    private static boolean prismMatches(Path game) {
+        try {
+            Path instance = game.getParent();
+            JsonArray components = object(instance.resolve("mmc-pack.json")).getAsJsonArray("components");
+            if (components == null) return false;
+            String loaderId = switch (HeaderIcon.forLoader(PACK.modLoader())) {
+                case FABRIC -> "net.fabricmc.fabric-loader";
+                case QUILT -> "org.quiltmc.quilt-loader";
+                case FORGE -> "net.minecraftforge";
+                case NEOFORGE -> "net.neoforged";
+                default -> throw new IllegalArgumentException("Unknown loader");
+            };
+            boolean mc = false, modloader = false;
+            for (JsonElement value : components) {
+                JsonObject c = value.getAsJsonObject();
+                if (!c.has("uid") || !c.has("version")) continue;
+                String id = c.get("uid").getAsString(), version = c.get("version").getAsString();
+                if (id.equals("net.minecraft") && version.equals(PACK.minecraftVersion())) mc = true;
+                if (id.equals(loaderId) && version.equals(PACK.modLoaderVersion())) modloader = true;
+            }
+            return mc && modloader;
+        } catch (IOException | RuntimeException e) { return false; }
+    }
+
+    private static List<InstallationLocation> locations() {
+        InstallationLocation standard = detectLocation();
+        Path home = Path.of(System.getProperty("user.home"));
+        List<Path> roots = switch (standard.operatingSystem()) {
+            case "Windows" -> List.of(Path.of(System.getenv().getOrDefault("APPDATA",
+                home.resolve("AppData/Roaming").toString())).resolve("PrismLauncher"));
+            case "macOS" -> List.of(home.resolve("Library/Application Support/PrismLauncher"));
+            default -> List.of(Path.of(System.getenv().getOrDefault("XDG_DATA_HOME",
+                home.resolve(".local/share").toString())).resolve("PrismLauncher"),
+                home.resolve(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher"));
+        };
+        Map<Path, InstallationLocation> choices = new LinkedHashMap<>();
+        for (Path root : roots) {
+            Set<Path> folders = new LinkedHashSet<>();
+            String primary = "instances";
+            try {
+                for (String line : Files.readAllLines(root.resolve("prismlauncher.cfg"))) {
+                    if (line.startsWith("InstanceDir=")) primary = line.substring("InstanceDir=".length()).strip();
+                    if (line.startsWith("AdditionalInstanceDirs=")) {
+                        for (JsonElement entry : JsonParser.parseString(line.substring(line.indexOf('=') + 1)).getAsJsonArray()) {
+                            if (entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString())
+                                folders.add(root.resolve(entry.getAsString()).normalize());
+                        }
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {}
+            try {
+                folders.add(root.resolve(primary.isBlank() ? "instances" : primary).normalize());
+            } catch (InvalidPathException ignored) {}
+            for (Path instances : folders) {
+                try (var dirs = Files.list(instances)) {
+                    dirs.filter(Files::isDirectory).sorted().forEach(instance -> {
+                        for (String folder : List.of("minecraft", ".minecraft")) {
+                            Path game = instance.resolve(folder).toAbsolutePath().normalize();
+                            if (Files.isDirectory(game) && prismFolder(game) && prismMatches(game)) {
+                                choices.putIfAbsent(game, new InstallationLocation(standard.operatingSystem(),
+                                    "Prism Launcher - " + instance.getFileName(), root, game));
+                                break;
+                            }
+                        }
+                    });
+                } catch (IOException | UncheckedIOException | SecurityException ignored) {}
+            }
+        }
+        if (choices.isEmpty() || Files.isDirectory(standard.game()))
+            choices.putIfAbsent(standard.game(), standard);
+        return List.copyOf(choices.values());
+    }
+
+    private static InstallationLocation preferredLocation(List<InstallationLocation> choices) {
+        return choices.stream().filter(x -> hasInstallRecord(x.game())).findFirst().orElse(choices.get(0));
+    }
+
+    private static InstallationLocation chooseLocation(List<InstallationLocation> choices) {
+        InstallationLocation preferred = preferredLocation(choices);
+        if (choices.size() == 1) return preferred;
+        JComboBox<String> picker = new JComboBox<>();
+        for (InstallationLocation x : choices)
+            picker.addItem(x.launcherName() + (hasInstallRecord(x.game()) ? " (installed)" : ""));
+        picker.setSelectedIndex(choices.indexOf(preferred));
+        JTextField path = new JTextField(42);
+        path.setEditable(false);
+        Runnable refresh = () -> {
+            path.setText(choices.get(picker.getSelectedIndex()).game().toString());
+            path.setCaretPosition(path.getText().length());
+            path.setToolTipText(path.getText());
+        };
+        picker.addActionListener(event -> refresh.run());
+        refresh.run();
+        Object[] message = {"Choose the installation to manage", picker, path};
+        int result = JOptionPane.showConfirmDialog(null, message, PACK.installerTitle(),
+            JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        return result == JOptionPane.OK_OPTION ? choices.get(picker.getSelectedIndex()) : null;
     }
 
     private static Optional<InstallationLocation> detectTLauncher(String os, Path standard, Path settings) {
@@ -1114,6 +1221,7 @@ public final class PackInstaller {
     }
 
     private static LoaderEvidence loaderEvidence(Path game) {
+        if (prismFolder(game)) return prismMatches(game) ? LoaderEvidence.INSTALLED_FILES : LoaderEvidence.MISSING;
         if (installedLoaderProfile(game).isPresent()) return LoaderEvidence.INSTALLED_FILES;
         if (latestLaunchMatches(game)) return LoaderEvidence.LAST_LAUNCH;
         return LoaderEvidence.MISSING;

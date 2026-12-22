@@ -10,12 +10,20 @@ A reusable Java installer for Minecraft modpacks. It reads a pack manifest and f
 
 The installer supports loader detection for Fabric, Quilt, Forge, and NeoForge. The assets builder currently reads Fabric-format mod metadata. The pack manifest controls available options and version requirements.
 
+## Prism Launcher
+
+The installer checks Prism's standard Windows, macOS, Linux and Linux Flatpak locations. It reads the configured instance directory and compares the Minecraft and loader versions in each instance's `mmc-pack.json` with the pack requirements. The component versions take priority over old launch logs.
+
+If multiple targets exist, choose the installation to manage and check the displayed game path. An existing installation of this pack is preferred, with matching Prism instances first. Updates and removal use the selected folder's own installation record. The installer does not create Prism instances or change launcher profiles.
+
+For portable setups, use `--game-dir` with the instance's inner `minecraft` or `.minecraft` directory. Run `java -jar Minecraft-ModPack-Installer.jar --detect` to print the default target without installing anything.
+
 ## Build
 
 Use Python 3.11 or newer, a JDK 17 or newer, and Gson 2.14.0. The output JAR includes Gson.
 
 ```sh
-python build.py installer --javac javac --gson gson-2.14.0.jar --version 2.0.17 --output Minecraft-ModPack-Installer.jar
+python build.py installer --javac javac --gson gson-2.14.0.jar --version 2.1.0 --output Minecraft-ModPack-Installer.jar
 ```
 
 Run `python build.py assets --help` for the assets builder. Pass a pack manifest, loader profile JSON, required input directory, and optional input directory. The builder writes a single ZIP with loose assets and the generated manifest.
